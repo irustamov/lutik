@@ -35,6 +35,8 @@ class KernirMacUITestCase: XCTestCase {
         app = XCUIApplication()
         // No windows restored from an earlier run: each test sees only the archive it opens.
         app.launchArguments += ["-ApplePersistenceIgnoreState", "YES"]
+        // ⌘S over the original saves without the "Test before replacing it?" question.
+        app.launchArguments += ["-KernirTestBeforeReplace", "neverTest"]
         // No Welcome window: it would cover the archive windows these tests use (WelcomeUITests opts out).
         if Self.suppressesWelcome { app.launchArguments += Self.welcomeSuppressionArguments }
     }

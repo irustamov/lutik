@@ -1,0 +1,31 @@
+Kernir patch 0027: cap the 7zip PPMd model at the process-wide decoder memory limit
+
+Upstream: libarchive 3.8.10, libarchive/archive_read_support_format_7zip.c (PPMd coder). Applies on top of 0026.
+
+The PPMd decoder allocates its whole model, whose size the coder properties declare (upstream accepted up to
+PPMD7_MAX_MEM_SIZE, about 4 GiB), so a few-KB .7z could have libarchive allocate gigabytes before decoding a byte.
+A model larger than kernir_lzma_memlimit_get() (0026's limit: 257 MiB by default, up to 1600 MiB in the macOS app) is
+now refused with ARCHIVE_ERRNO_FILE_FORMAT and KERNIR_PPMD_MEMLIMIT_MESSAGE ("PPMd model exceeds Kernir memory
+limit", include/kernir_memlimit.h), which Kernir reports as a damaged archive (also under 7zAES, never as a wrong
+password). 7-Zip's PPMd presets (MemSize = 1 << (level + 19) in PpmdEncoder.cpp, so 256 MiB at -mx9, under the
+257 MiB default; libarchive's writer uses 16 MiB) read as before.
+
+Apply from Sources/CLibArchive: patch -p1 < patches/0027-7zip-ppmd-memlimit.patch
+
+--- a/libarchive/archive_read_support_format_7zip.c
++++ b/libarchive/archive_read_support_format_7zip.c
+@@ -1801,6 +1801,14 @@ init_decompression(struct archive_read *a, struct _7zip *zip,
+ 			    "Malformed PPMd parameter");
+ 			return (ARCHIVE_FAILED);
+ 		}
++		/* Kernir patch 0027: the model is allocated whole, and
++		 * upstream took up to 4 GiB from a few header bytes. */
++		if (msize > kernir_lzma_memlimit_get()) {
++			archive_set_error(&a->archive,
++			    ARCHIVE_ERRNO_FILE_FORMAT,
++			    KERNIR_PPMD_MEMLIMIT_MESSAGE);
++			return (ARCHIVE_FAILED);
++		}
+ 		__archive_ppmd7_functions.Ppmd7_Construct(&zip->ppmd7_context);
+ 		r = __archive_ppmd7_functions.Ppmd7_Alloc(
+ 			&zip->ppmd7_context, msize);

@@ -196,6 +196,9 @@ struct zip {
 	/* Flags to mark progress of decompression. */
 	char			decompress_init;
 	char			end_of_entry;
+	/* Kernir: read_data serves a symlink's body (data descriptor) */
+	char			reading_link_body;
+	struct archive_string	link_body;
 
 	unsigned char 		*uncompressed_buffer;
 	size_t 			uncompressed_buffer_size;
@@ -1240,6 +1243,66 @@ process_extra(struct archive_read *a, struct archive_entry *entry,
 	return ARCHIVE_OK;
 }
 
+static int archive_read_format_zip_read_data(struct archive_read *,
+    const void **, size_t *, int64_t *);
+
+/*
+ * Kernir: reads the body of a symlink entry whose sizes follow it in a data
+ * descriptor (bit 3, compressed size 0 in the local header) through the
+ * entry's data path, which finds the end, consumes the descriptor and checks
+ * the CRC and sizes; the target is held in memory, so it has the 64 KiB bound
+ * of a sized link entry.
+ */
+static int
+zip_read_link_body(struct archive_read *a, struct zip *zip,
+    struct archive_string *as)
+{
+	const void *buff;
+	size_t size, total = 0;
+	int64_t offset;
+	int r;
+
+	archive_string_empty(as);
+	zip->entry_bytes_remaining = 0;
+	zip->reading_link_body = 1;
+	for (;;) {
+		r = archive_read_format_zip_read_data(a, &buff, &size, &offset);
+		if (r == ARCHIVE_EOF) {
+			r = ARCHIVE_OK;
+			break;
+		}
+		if (r != ARCHIVE_OK) {
+			/* The body did not reach its end (and a warning
+			 * skips the CRC update): not a usable target. */
+			if (r == ARCHIVE_WARN)
+				r = ARCHIVE_FATAL;
+			break;
+		}
+		/* Count raw bytes, NULs included (archive_strncat stops at
+		 * a NUL, so a body of zeros would never reach the cap); the
+		 * target is cut at its first NUL later, as upstream. */
+		if (size > 64 * 1024 - total) {
+			archive_set_error(&a->archive, ARCHIVE_ERRNO_MISC,
+			    "Zip file with oversized link entry");
+			r = ARCHIVE_FATAL;
+			break;
+		}
+		total += size;
+		if (size > 0 && archive_array_append(as, buff, size) == NULL) {
+			archive_set_error(&a->archive, ENOMEM,
+			    "Can't allocate memory for Symlink");
+			r = ARCHIVE_FATAL;
+			break;
+		}
+	}
+	zip->reading_link_body = 0;
+	if (r != ARCHIVE_OK)
+		return (r);
+	__archive_read_consume(a, zip->unconsumed);
+	zip->unconsumed = 0;
+	return (ARCHIVE_OK);
+}
+
 /*
  * Assumes file pointer is at beginning of local file header.
  */
@@ -1531,7 +1594,24 @@ zip_read_local_file_header(struct archive_read *a, struct archive_entry *entry,
 
 		// take into account link compression if any
 		size_t linkname_full_length = linkname_length;
-		if (zip->entry->compression != 0)
+		if ((zip_entry->zip_flags & ZIP_LENGTH_AT_END)
+		    && zip_entry->compressed_size == 0
+		    && 0 == (zip_entry->zip_flags
+			& (ZIP_ENCRYPTED | ZIP_STRONG_ENCRYPTED)))
+		{
+			/* Kernir: the target is the body before the data
+			 * descriptor; upstream read none of it (stored)
+			 * or the first decoded chunk (compressed) */
+			int status = zip_read_link_body(a, zip,
+			    &zip->link_body);
+			if (status < ARCHIVE_WARN)
+				return (status);
+			if (status == ARCHIVE_WARN)
+				ret = ARCHIVE_WARN;
+			p = zip->link_body.s != NULL ? zip->link_body.s : "";
+			linkname_full_length = archive_strlen(&zip->link_body);
+		}
+		else if (zip->entry->compression != 0)
 		{
 			// symlink target string appeared to be compressed
 			int status = ARCHIVE_FATAL;
@@ -2092,7 +2172,9 @@ zipx_xz_init(struct archive_read *a, struct zip *zip)
 	}
 
 	memset(&zip->zipx_lzma_stream, 0, sizeof(zip->zipx_lzma_stream));
-	r = lzma_stream_decoder(&zip->zipx_lzma_stream, UINT64_MAX, 0);
+	/* Kernir patch 0026: limited (upstream: UINT64_MAX). */
+	r = lzma_stream_decoder(&zip->zipx_lzma_stream, kernir_lzma_memlimit_get(),
+	    0);
 	if (r != LZMA_OK) {
 		archive_set_error(&(a->archive), ARCHIVE_ERRNO_MISC,
 		    "xz initialization failed (%d)",
@@ -2144,7 +2226,9 @@ zipx_lzma_alone_init(struct archive_read *a, struct zip *zip)
 	 * "lzma alone" decoder from XZ Utils. */
 
 	memset(&zip->zipx_lzma_stream, 0, sizeof(zip->zipx_lzma_stream));
-	r = lzma_alone_decoder(&zip->zipx_lzma_stream, 576 * ((uint64_t)1 << 20));
+	/* Kernir patch 0026: limited (upstream: 576 MiB). */
+	r = lzma_alone_decoder(&zip->zipx_lzma_stream,
+	    kernir_lzma_memlimit_get());
 	if (r != LZMA_OK) {
 		archive_set_error(&(a->archive), ARCHIVE_ERRNO_MISC,
 		    "lzma initialization failed (%d)", r);
@@ -2263,9 +2347,10 @@ zipx_lzma_alone_init(struct archive_read *a, struct zip *zip)
 	 * output bytes yet. */
 	r = lzma_code(&zip->zipx_lzma_stream, LZMA_RUN);
 	if (r != LZMA_OK) {
-		if (r == LZMA_MEMLIMIT_ERROR)
-			archive_set_error(&a->archive, ENOMEM,
-			    "lzma stream requires too much memory");
+		if (r == LZMA_MEMLIMIT_ERROR) /* Kernir patch 0026 */
+			archive_set_error(&a->archive,
+			    ARCHIVE_ERRNO_FILE_FORMAT,
+			    KERNIR_LZMA_MEMLIMIT_MESSAGE);
 		else
 			archive_set_error(&a->archive, ARCHIVE_ERRNO_PROGRAMMER,
 			    "lzma stream initialization error");
@@ -2335,6 +2420,12 @@ zip_read_data_zipx_xz(struct archive_read *a, const void **buff,
 		case LZMA_NO_CHECK:
 		case LZMA_OK:
 			break;
+
+		case LZMA_MEMLIMIT_ERROR: /* Kernir patch 0026 */
+			archive_set_error(&a->archive,
+			    ARCHIVE_ERRNO_FILE_FORMAT,
+			    KERNIR_LZMA_MEMLIMIT_MESSAGE);
+			return (ARCHIVE_FATAL);
 
 		default:
 			archive_set_error(&a->archive, ARCHIVE_ERRNO_MISC,
@@ -3562,8 +3653,10 @@ archive_read_format_zip_read_data(struct archive_read *a,
 	if (zip->end_of_entry)
 		return (ARCHIVE_EOF);
 
-	/* Return EOF immediately if this is a non-regular file. */
-	if (AE_IFREG != (zip->entry->mode & AE_IFMT))
+	/* Return EOF immediately if this is a non-regular file
+	 * (Kernir: unless zip_read_link_body reads a symlink's body). */
+	if (AE_IFREG != (zip->entry->mode & AE_IFMT)
+	    && !zip->reading_link_body)
 		return (ARCHIVE_EOF);
 
 	__archive_read_consume(a, zip->unconsumed);
@@ -3741,6 +3834,7 @@ archive_read_format_zip_cleanup(struct archive_read *a)
 	free(zip->erd);
 	free(zip->v_data);
 	archive_string_free(&zip->format_name);
+	archive_string_free(&zip->link_body);
 	free(zip);
 	a->format->data = NULL;
 	return (ARCHIVE_OK);
@@ -3942,15 +4036,19 @@ archive_read_format_zip_streamable_read_header(struct archive_read *a,
 			       * and may not help with regular file
 			       * permissions, either.  <sigh>
                                */
-                              if (p[2] == '\001' && p[3] == '\002') {
+                              /* Kernir patch 0028: at the central
+                               * directory or the end record, read a
+                               * filtered stream to its end so the
+                               * filter checks its trailer; neither is
+                               * parsed. A plain zip stops here. */
+                              if ((p[2] == '\001' && p[3] == '\002')
+                                  || (p[2] == '\005' && p[3] == '\006')
+                                  || (p[2] == '\006' && p[3] == '\006')) {
+                                      if (__archive_read_kernir_drain_filters(a)
+                                          != ARCHIVE_OK)
+                                              return (ARCHIVE_FATAL);
                                       return (ARCHIVE_EOF);
                               }
-
-                              /* End of central directory?  Must be an
-                               * empty archive. */
-                              if ((p[2] == '\005' && p[3] == '\006')
-                                  || (p[2] == '\006' && p[3] == '\006'))
-                                      return (ARCHIVE_EOF);
 			}
 			++p;
 			++skipped;

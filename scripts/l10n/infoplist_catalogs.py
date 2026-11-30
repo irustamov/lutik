@@ -23,8 +23,16 @@ What goes in a catalog (English only, every entry extractionState "manual"):
   a ServicesMenu.xcstrings next to its InfoPlist.xcstrings, with one key per NSMenuItem title,
   and the build compiles it into <lang>.lproj/ServicesMenu.strings.
 
-The catalog lives next to the target's Info.plist. That directory must be a source directory of
-that target and of no other target, so xcodegen adds the catalog to exactly one bundle.
+Targets are read after XcodeGen's template merge (dictionaries merge, arrays append, scalars
+replace). The catalog lives next to the target's Info.plist. That directory must be a source
+directory of that target and of no other target, so xcodegen adds the catalog to exactly one bundle.
+The one exception: targets built from one template (KernirMac, KernirMacDirect) share the catalog
+in that template's Info.plist directory, which their common sources carry, when their localized
+entries are identical. A target whose own Info.plist sits outside its sources (KernirMacDirect's
+App/macOSDirect/Info.plist, which only adds the Sparkle keys) gets the catalog by that fallback.
+Any other two targets with the same catalog directory are refused. Every target's committed
+Info.plist is still checked against project.yml. Not modelled, and refused: `${...}` and `$name` substitution,
+`templateAttributes` and `:REPLACE` keys in targets and targetTemplates.
 
 InfoPlist.xcstrings and ServicesMenu.xcstrings are generator-owned; the catalog sync and the code-key
 check skip them; regenerate with scripts/l10n/infoplist_catalogs.py.
@@ -249,7 +257,79 @@ def parse_yaml(text):
     doc = block(lines[0][0])
     if pos[0] != len(lines):
         raise YamlError(f"project.yml:{lines[pos[0]][2]}: unexpected indentation")
-    return doc
+    return expand_templates(doc)
+
+
+def _merge(base, over):
+    """XcodeGen's merge of a target onto a template: dictionaries merge key by key, arrays append,
+    scalars replace."""
+    if isinstance(base, dict) and isinstance(over, dict):
+        out = dict(base)
+        for key, value in over.items():
+            out[key] = _merge(base[key], value) if key in base else value
+        return out
+    if isinstance(base, list) and isinstance(over, list):
+        return base + over
+    return over
+
+
+def _reject_unsupported(node, where):
+    """Raises YamlError for the XcodeGen features this reader does not model: `${target_name}` /
+    `${platform}` substitution, `templateAttributes` and `:REPLACE` keys. Left alone they would silently mis-model a template."""
+    if isinstance(node, dict):
+        for key, value in node.items():
+            if isinstance(key, str):
+                if key == "templateAttributes":
+                    raise YamlError(f"{where}: templateAttributes is not supported")
+                if key.endswith(":REPLACE"):
+                    raise YamlError(f"{where}: a :REPLACE key ({key!r}) is not supported")
+            _reject_unsupported(key, where)
+            _reject_unsupported(value, where)
+    elif isinstance(node, list):
+        for value in node:
+            _reject_unsupported(value, where)
+    elif isinstance(node, str):
+        # XcodeGen's own substitutions only. Any other `${NAME}` / `$NAME` is a shell variable
+        # (e.g. "${SRCROOT}" in a script phase) and stays allowed; template attribute names need no
+        # check here because templateAttributes itself is refused.
+        if re.search(r"\$\{(target_name|platform)\}", node):
+            raise YamlError(f"{where}: ${{...}} substitution ({node!r}) is not supported")
+        if re.search(r"\$(target_name|platform)(?![A-Za-z0-9_])", node):
+            raise YamlError(f"{where}: $name substitution ({node!r}) is not supported")
+
+
+def resolve_templates(templates, names, where, _stack=()):
+    """The merge of the named templates in order, each after the templates listed in its own
+    `templates:` (XcodeGen applies those first). The result has no `templates` key."""
+    merged = {}
+    for t in names:
+        if t not in templates:
+            raise YamlError(f"{where}: unknown template {t!r}")
+        if t in _stack:
+            raise YamlError(f"{where}: template cycle {' > '.join(_stack + (t,))}")
+        body = templates[t] if isinstance(templates[t], dict) else {}
+        nested = resolve_templates(templates, body.get("templates") or [], where, _stack + (t,))
+        own = {k: v for k, v in body.items() if k != "templates"}
+        merged = _merge(merged, _merge(nested, own))
+    return merged
+
+
+def expand_templates(doc):
+    """Returns doc with every target merged onto its `templates:` (in order, nested templates
+    first), so the checks see the sources and info a target really gets. A merged target keeps its
+    `templates` list. Raises YamlError for `${...}`, `templateAttributes` and `:REPLACE`."""
+    if not isinstance(doc, dict) or not isinstance(doc.get("targets"), dict):
+        return doc
+    templates = doc.get("targetTemplates") or {}
+    _reject_unsupported(templates, "targetTemplates")
+    out = dict(doc)
+    out["targets"] = {}
+    for name, target in doc["targets"].items():
+        _reject_unsupported(target, f"target {name}")
+        names = (target.get("templates") or []) if isinstance(target, dict) else []
+        merged = resolve_templates(templates, names, f"target {name}")
+        out["targets"][name] = _merge(merged, target) if names else target
+    return out
 
 
 # ---------------------------------------------------------------------------
@@ -336,24 +416,62 @@ def _source_dirs(target):
 CATALOG_NAMES = ("InfoPlist.xcstrings", "ServicesMenu.xcstrings")
 
 
+def _template_info_dir(project, names):
+    """The directory of the Info.plist path the named templates merge to (the last one that sets a
+    path wins, as XcodeGen's scalar replace does), or None."""
+    templates = project.get("targetTemplates") or {}
+    path = (resolve_templates(templates, names, "templates").get("info") or {}).get("path")
+    return os.path.normpath(os.path.dirname(path)) if path else None
+
+
+def _catalog_dir(project, target, info_dir):
+    """Where the target's catalogs live: next to its Info.plist, when that directory is one of its
+    sources. A target that keeps its Info.plist outside its sources (KernirMacDirect: the plist
+    differs, the sources are its template's) shares the catalogs in its templates' Info.plist
+    directory, which its sources already carry."""
+    if any(info_dir == d or info_dir.startswith(d + os.sep) for d in _source_dirs(target)):
+        return info_dir
+    return _template_info_dir(project, target.get("templates") or []) or info_dir
+
+
+def _sharing_templates(project, target, catalog_dir):
+    """The target's templates (nested ones included) whose own Info.plist directory is catalog_dir."""
+    templates = project.get("targetTemplates") or {}
+    out = set()
+
+    def visit(names):
+        for t in names:
+            if t in out:
+                continue
+            if _template_info_dir(project, [t]) == catalog_dir:
+                out.add(t)
+            visit((templates.get(t) or {}).get("templates") or [])
+    visit(target.get("templates") or [])
+    return out
+
+
 def plan_catalogs(project):
-    """Returns [(target name, catalog path, {key: (value, comment)})], sorted by path: each
-    target's InfoPlist.xcstrings, and its ServicesMenu.xcstrings when it has NSServices."""
+    """Returns [(target names, catalog path, {key: (value, comment)}, [Info.plist paths])], sorted
+    by path: each target's InfoPlist.xcstrings, and its ServicesMenu.xcstrings when it has
+    NSServices. Only targets built from one template whose Info.plist directory holds the catalog
+    share it, and only when they localize the same entries; any other sharing raises ProjectError."""
     targets = project.get("targets") or {}
-    plans = []
+    plans = []   # (target, catalog, entries, Info.plist path, sharing templates), per target and catalog
+    owners = {}  # catalog path -> the targets whose sources contain its directory
     for name, target in targets.items():
         info = target.get("info")
         if not info:
             continue
         platform = target.get("platform")
         props = info.get("properties") or {}
+        if not isinstance(info, dict) or not info.get("path"):
+            raise ProjectError(f"{name}: info has no path")
         info_dir = os.path.normpath(os.path.dirname(info["path"]))
-        catalog = os.path.join(info_dir, "InfoPlist.xcstrings")
-        owners = [other for other, t in targets.items() if any(
-            info_dir == d or info_dir.startswith(d + os.sep) for d in _source_dirs(t))]
-        if owners != [name]:
-            raise ProjectError(f"{catalog}: its directory is a source of {owners or 'no target'}, "
-                               f"not only of {name}")
+        catalog_dir = _catalog_dir(project, target, info_dir)
+        catalog = os.path.join(catalog_dir, "InfoPlist.xcstrings")
+        sharing = _sharing_templates(project, target, catalog_dir)
+        owners[catalog] = [other for other, t in targets.items() if any(
+            catalog_dir == d or catalog_dir.startswith(d + os.sep) for d in _source_dirs(t))]
         ext_point = ((props.get("NSExtension") or {}).get("NSExtensionPointIdentifier"))
         kind = ext_point or target.get("type")
         entries = {}
@@ -389,7 +507,7 @@ def plan_catalogs(project):
             if value in entries:
                 raise ProjectError(f"{name}: {value!r} collides with a bundle key")
             entries[resolve(value, "type name")] = (value, value_comment(value_roles, platform))
-        plans.append((name, catalog, entries))
+        plans.append((name, catalog, entries, info["path"], sharing))
 
         services = props.get("NSServices") or []
         if services:
@@ -401,8 +519,34 @@ def plan_catalogs(project):
                 if title in menu:
                     raise ProjectError(f"{name}: two NSServices entries are titled {title!r}")
                 menu[resolve(title, "NSMenuItem")] = (title, services_menu_comment(service))
-            plans.append((name, os.path.join(info_dir, "ServicesMenu.xcstrings"), menu))
-    return sorted(plans, key=lambda p: p[1])
+            menu_catalog = os.path.join(catalog_dir, "ServicesMenu.xcstrings")
+            owners[menu_catalog] = owners[catalog]
+            plans.append((name, menu_catalog, menu, info["path"], sharing))
+
+    grouped = {}   # catalog path -> [targets, entries, [Info.plist paths], shared templates]
+    for name, catalog, entries, info_path, sharing in plans:
+        if catalog not in grouped:
+            grouped[catalog] = [[name], entries, [info_path], set(sharing)]
+            continue
+        names, first, info_paths, common = grouped[catalog]
+        common &= sharing
+        if not common:
+            raise ProjectError(f"{catalog}: {names[0]} and {name} share it, but a catalog is shared "
+                               "only by targets built from one template whose Info.plist directory "
+                               "it is")
+        if entries != first:
+            raise ProjectError(f"{catalog}: {names[0]} and {name} share it but localize different "
+                               f"entries (only in {names[0]}: {sorted(set(first) - set(entries))}, "
+                               f"only in {name}: {sorted(set(entries) - set(first))}, different "
+                               f"values: {sorted(k for k in set(first) & set(entries) if first[k] != entries[k])})")
+        names.append(name)
+        info_paths.append(info_path)
+    for catalog, (names, _, _, _) in grouped.items():
+        if sorted(owners[catalog]) != sorted(names):
+            raise ProjectError(f"{catalog}: its directory is a source of {owners[catalog] or 'no target'}, "
+                               f"not exactly of {names} (the targets that generate it)")
+    return [(names, catalog, entries, info_paths)
+            for catalog, (names, entries, info_paths, _) in sorted(grouped.items())]
 
 
 # ---------------------------------------------------------------------------
@@ -486,12 +630,21 @@ def run(root, check):
     plans = plan_catalogs(project)
     problems = []
     expected = set()
-    for name, catalog, entries in plans:
+    for names, catalog, entries, info_paths in plans:
+        name = " + ".join(names)
         expected.add(catalog)
         text = catalog_text(entries)
         path = os.path.join(root, catalog)
-        info_path = os.path.join(os.path.dirname(path), "Info.plist")
-        if os.path.basename(catalog) == "InfoPlist.xcstrings" and os.path.exists(info_path):
+        for info_rel in info_paths if os.path.basename(catalog) == "InfoPlist.xcstrings" else []:
+            info_path = os.path.join(root, info_rel)
+            if not os.path.exists(info_path):
+                # The Info.plists are committed (xcodegen regenerates them): gone means a broken checkout.
+                if check:
+                    problems.append(f"{info_rel}: missing (run xcodegen)")
+                else:
+                    print(f"infoplist_catalogs: warning: {info_rel}: missing (run xcodegen); "
+                          "its strings were not compared", file=sys.stderr)
+                continue
             from_plist = plist_strings(info_path)
             from_yml = {k: v for k, (v, _) in entries.items() if k != "CFBundleName"}
             if from_plist != from_yml:
@@ -499,7 +652,7 @@ def run(root, check):
                 extra = sorted(set(from_plist) - set(from_yml))
                 differ = sorted(k for k in set(from_yml) & set(from_plist)
                                 if from_yml[k] != from_plist[k])
-                problems.append(f"{os.path.relpath(info_path, root)} does not match project.yml "
+                problems.append(f"{info_rel} does not match project.yml "
                                 f"(run xcodegen): only in project.yml {missing}, "
                                 f"only in Info.plist {extra}, different values for {differ}")
         if check:

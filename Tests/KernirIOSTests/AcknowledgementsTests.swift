@@ -10,6 +10,7 @@ import Testing
         let text = try String(contentsOf: url, encoding: .utf8)
         #expect(text.contains("## libarchive"))
         #expect(text.contains("## zstd"))
+        #expect(text.contains("## xz liblzma"))
         #expect(text.contains("Redistribution and use in source and binary forms"))
     }
 
@@ -19,6 +20,16 @@ import Testing
         #expect(rendered.contains("Redistribution and use in source and binary forms"))
         #expect(!rendered.contains("```"))
         #expect(!rendered.contains("## "))
+    }
+
+    /// The bundled file carries Sparkle's notice for the Mac's GitHub build; the iOS app has no
+    /// Sparkle, so its notices leave that section out.
+    @Test func noticesLeaveOutSparkle() throws {
+        let url = try #require(Acknowledgements.url)
+        #expect(try String(contentsOf: url, encoding: .utf8).contains(ThirdPartyNotices.sparkleHeading))
+        let rendered = String(Acknowledgements.load().characters)
+        #expect(!rendered.contains("Sparkle"))
+        #expect(rendered.contains("xz liblzma") && rendered.contains("System libraries"))
     }
 
     @Test func licenseBlocksKeepTheirLineBreaks() {

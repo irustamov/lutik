@@ -853,4 +853,85 @@ extension ArchiveDocumentTests {
             #expect(document.state.progress == nil)
         }
     }
+
+    /// A split save holds the watched copies' changes while it runs, until it is cancelled too (`finishSave`
+    /// releases them): a held change replaced meanwhile would delete the snapshot the set is read from.
+    @Test func aSplitSaveHoldsWatchedChangesWhileItRuns() async throws {
+        let (root, archive) = try makeSplitRoot()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let fake = SplitFakeEngine(.runUntilCancelled)
+        try await withSplitEngine(fake, trash: FakeTrash(in: root)) {
+            let document = try ArchiveDocument(contentsOf: archive, ofType: "public.zip-archive")
+            defer { document.close() }
+            try chooseSplit(in: document)
+            #expect(!document.openedFiles.isHoldingChanges)
+            let saving = Task {
+                try await document.save(to: root.appendingPathComponent("Photos"), ofType: "public.zip-archive",
+                                        for: .saveAsOperation)
+            }
+            try await waitForSplitWrite(fake)
+            #expect(document.openedFiles.isHoldingChanges)
+            let cancel = try #require(document.state.progress?.cancel)
+            cancel()
+
+            _ = await saving.result
+            #expect(!document.openedFiles.isHoldingChanges)
+        }
+    }
+
+    /// A split save of a read-only set writes the change held for Save As into the set: the question about it,
+    /// still waiting for its turn, then starts no Save As, and the close review has nothing to ask.
+    @Test func aSplitSaveThatWroteTheHeldChangeLeavesNothingToAsk() async throws {
+        let (root, _) = try makeSplitRoot()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let first = root.appendingPathComponent("set.7z.001")
+        try Data("7z".utf8).write(to: first)
+        let partsFolder = root.appendingPathComponent("parts", isDirectory: true)
+        try FileManager.default.createDirectory(at: partsFolder, withIntermediateDirectories: false)
+        try Data("7z".utf8).write(to: partsFolder.appendingPathComponent("set.7z.002"))
+        let fake = SplitFakeEngine(volumeSet: true)
+        try await withSplitEngine(fake, trash: FakeTrash(in: root)) {
+            let document = try ArchiveDocument(contentsOf: first, ofType: "org.7-zip.7-zip-archive")
+            defer { document.close() }
+            let model = try #require(document.model)
+            #expect(!model.isEditable)
+            let questions = HeldChangeQuestions()
+            document.readOnlyChangePresenter = { _, reply in questions.replies.append(reply) }
+            document.readOnlyChangeSaveAs = { questions.saveAsRuns += 1 }
+            let copy = try await model.copyForOpening("README.md")
+            await document.openedFiles.watch(copy, debounce: .milliseconds(50)) { [weak document] file in
+                await document?.applyWatchedChange(file) ?? false
+            }
+            try Data("edited elsewhere".utf8).write(to: copy)
+            try await waitForSplitCondition { questions.replies.count == 1 }
+            try await waitForSplitCondition { document.openedFiles.isWatchIdle(copy) }
+            let snapshot = try #require(model.heldUpdates.first?.snapshot)
+
+            try chooseSplit(in: document)
+            try await document.save(to: root.appendingPathComponent("Copy"), ofType: "org.7-zip.7-zip-archive",
+                                    for: .saveAsOperation)
+            #expect(fake.volumeCalls.first?.changes.additions.map(\.sourceURL) == [snapshot])
+            #expect(model.heldUpdates.map(\.snapshot) == [snapshot])
+            #expect(model.changedOpenedFiles().isEmpty)
+
+            let reply = try #require(questions.replies.first)
+            reply(.saveAs)
+            #expect(questions.saveAsRuns == 0)
+        }
+    }
+
+    private func waitForSplitCondition(_ condition: () -> Bool) async throws {
+        let deadline = ContinuousClock.now + .seconds(60)
+        while !condition() {
+            try #require(ContinuousClock.now < deadline, "timed out")
+            try await Task.sleep(for: .milliseconds(10))
+        }
+    }
+}
+
+/// The read-only archive questions a split save test's document showed, their answers not yet given, and the
+/// Save As runs answering them started.
+@MainActor private final class HeldChangeQuestions {
+    var replies: [@MainActor (ArchiveDocument.ReadOnlyChangeAnswer) -> Void] = []
+    var saveAsRuns = 0
 }

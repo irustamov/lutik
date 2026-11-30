@@ -25,6 +25,14 @@ enum MainMenu {
         let menu = NSMenu(title: appName)
         menu.addItem(item(String(localized: "About \(appName)"),
                           #selector(AppDelegate.showAbout(_:))))
+        #if KERNIR_UPDATES
+        // The GitHub build only (UpdaterController); the App Store app has no updater.
+        let checkForUpdates = item(String(localized: "Check for Updates…",
+                                          comment: "App menu command, right under About, in the app downloaded from GitHub only: checks now for a new version of the app. Used only by KernirMacDirect, the GitHub build with Sparkle updates: keep this key even when a KernirMac (App Store) build marks it stale."),
+                                   #selector(UpdaterController.checkForUpdates(_:)))
+        checkForUpdates.target = UpdaterController.shared
+        menu.addItem(checkForUpdates)
+        #endif
         menu.addItem(.separator())
         menu.addItem(item(String(localized: "Settings…"), #selector(AppDelegate.showSettings(_:)), ","))
         menu.addItem(.separator())
@@ -69,6 +77,9 @@ enum MainMenu {
         menu.addItem(item(String(localized: "Quick Look"),
                           #selector(ArchiveWindowController.toggleQuickLook(_:)), "y"))
         menu.addItem(item(String(localized: "Get Info"), #selector(ArchiveWindowController.showInfo(_:)), "i"))
+        menu.addItem(item(String(localized: "Test Archive",
+                    comment: "File menu command: reads every item of the archive file to find damaged ones."),
+                          #selector(ArchiveWindowController.testArchive(_:))))
         // ⌘↓ opens the selected rows, as in Finder. Hidden: a visible "Open" next to "Open…"
         // would confuse; double-click and the context menu are the visible ways.
         let openSelection = item(String(localized: "Open",

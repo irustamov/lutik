@@ -8,6 +8,8 @@ struct PasswordSheet: View {
     let error: String?
     /// Shown under the error, in secondary text (a 7z that may be damaged).
     let hint: String?
+    /// Whether "Remember in Keychain" is shown: never for a nested archive's temporary copy (#6).
+    var offersRemember = true
     /// The password and whether to remember it in the Keychain.
     let unlock: @MainActor (_ password: String, _ remember: Bool) async -> Void
     let cancel: @MainActor () -> Void
@@ -26,7 +28,9 @@ struct PasswordSheet: View {
                         .focused($isFieldFocused)
                         .submitLabel(.go)
                         .onSubmit(open)
-                    Toggle("Remember in Keychain", isOn: $remember)
+                    if offersRemember {
+                        Toggle("Remember in Keychain", isOn: $remember)
+                    }
                 } header: {
                     Text("“\(name)” is password protected.")
                 } footer: {

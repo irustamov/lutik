@@ -1088,8 +1088,13 @@ archive_read_format_rar_read_header(struct archive_read *a,
         return (ARCHIVE_FATAL);
 #endif
       }
-      if (head_type == ENDARC_HEAD)
+      if (head_type == ENDARC_HEAD) {
+        /* Kernir patch 0028: read a filtered stream to its end so
+         * the filter checks its trailer; a plain rar stops here. */
+        if (__archive_read_kernir_drain_filters(a) != ARCHIVE_OK)
+          return (ARCHIVE_FATAL);
         return (ARCHIVE_EOF);
+      }
       break;
 
     case NEWSUB_HEAD:

@@ -1,0 +1,200 @@
+Kernir patch 0029: tar fails an oversized special or pax header without reading its body; the streaming zip reader reads a data-descriptor symlink's target
+
+Upstream: libarchive 3.8.10, libarchive/archive_read_support_format_tar.c (read_body_to_string, the
+size > pathname_limit branch; header_pax_records, the ext_size > ext_size_limit branch) and
+archive_read_support_format_zip.c (struct zip, a new zip_read_link_body, zip_read_local_file_header's symlink
+branch, archive_read_format_zip_read_data, archive_read_format_zip_cleanup). Applies on top of 0001-0028.
+
+tar: a GNU long name or long link ('L', 'K') or Solaris ACL ('A') header declaring over 1 MiB, and a pax
+extended header ('x', 'g') declaring over 1 GiB, were consumed (the whole declared body, up to entry_limit,
+2^60 bytes, read and discarded through any filter: a decompression bomb of "A" kept the reader busy for its
+whole size) and then reported with ARCHIVE_WARN. Now both fail at once without consuming anything:
+ARCHIVE_FATAL, ARCHIVE_ERRNO_FILE_FORMAT, "Special header too large: %lld > 1MiB" and "pax extended header
+too large: %lld > %lld". The bounds are unchanged; bodies under them read as before.
+
+zip (streaming reader only: the seekable reader clears bit 3 from central directory entries): a symlink
+whose local header has bit 3 set, compressed size 0 and no encryption has its target read through the entry's
+data path (archive_read_format_zip_read_data, which returns EOF for non-regular entries unless the new
+zip->reading_link_body is set), so the stored scan or the decoder finds the end, the data descriptor is
+consumed and the CRC32 and sizes are checked as for a regular file; the target is collected in
+zip->link_body (freed at cleanup, appended with archive_array_append, which keeps NULs), held to the 64 KiB
+of a sized link entry counted in raw decoded bytes, NULs included, so a body that decodes to zeros (a deflate
+or zstd bomb) fails at 64 KiB too ("Zip file with oversized link entry", ARCHIVE_FATAL; the target is cut at
+its first NUL later in archive_entry_copy_symlink_l, as upstream); a data error (bad CRC, wrong size,
+truncation) is returned from the header read, and any other status than OK/EOF from the data path (a warning
+would skip the CRC update) stops the read and fails the header.
+Upstream gave such a link an empty target (stored) or the first decoded chunk (deflate, from a stream with no
+declared length). The entry ends at end_of_entry with the descriptor consumed, so the next header reads at
+the next local header. Directories and sized links are unchanged.
+
+Apply from Sources/CLibArchive: patch -p1 < patches/0029-reader-size-caps.patch
+
+--- a/libarchive/archive_read_support_format_tar.c
++++ b/libarchive/archive_read_support_format_tar.c
+@@ -1332,15 +1332,13 @@
+ 		return (ARCHIVE_FATAL);
+ 	}
+ 	if (size > (int64_t)pathname_limit) {
++		/* Kernir: fail without reading the declared body (up to
++		 * entry_limit bytes, through any filter) */
+ 		archive_string_empty(as);
+-		int64_t to_consume = ((size + 511) & ~511);
+-		if (to_consume != __archive_read_consume(a, to_consume)) {
+-			return (ARCHIVE_FATAL);
+-		}
+-		archive_set_error(&a->archive, EINVAL,
++		archive_set_error(&a->archive, ARCHIVE_ERRNO_FILE_FORMAT,
+ 		    "Special header too large: %lld > 1MiB",
+ 		    (long long)size);
+-		return (ARCHIVE_WARN);
++		return (ARCHIVE_FATAL);
+ 	}
+ 	r = read_bytes_to_string(a, as, size, unconsumed);
+ 	*unconsumed += 0x1ff & (-size);
+@@ -2026,14 +2024,11 @@
+ 
+ 	ext_padding = 0x1ff & (-ext_size);
+ 	if (ext_size > ext_size_limit) {
+-		/* Consume the pax extension body and return an error */
+-		if (ext_size + ext_padding != __archive_read_consume(a, ext_size + ext_padding)) {
+-			return (ARCHIVE_FATAL);
+-		}
+-		archive_set_error(&a->archive, EINVAL,
+-		    "Ignoring oversized pax extensions: %lld > %lld",
++		/* Kernir: fail without reading the declared body */
++		archive_set_error(&a->archive, ARCHIVE_ERRNO_FILE_FORMAT,
++		    "pax extended header too large: %lld > %lld",
+ 		    (long long)ext_size, (long long)ext_size_limit);
+-		return (ARCHIVE_WARN);
++		return (ARCHIVE_FATAL);
+ 	}
+ 	if (tar_flush_unconsumed(a, unconsumed) != ARCHIVE_OK) {
+ 		return (ARCHIVE_FATAL);
+--- a/libarchive/archive_read_support_format_zip.c
++++ b/libarchive/archive_read_support_format_zip.c
+@@ -196,6 +196,9 @@
+ 	/* Flags to mark progress of decompression. */
+ 	char			decompress_init;
+ 	char			end_of_entry;
++	/* Kernir: read_data serves a symlink's body (data descriptor) */
++	char			reading_link_body;
++	struct archive_string	link_body;
+ 
+ 	unsigned char 		*uncompressed_buffer;
+ 	size_t 			uncompressed_buffer_size;
+@@ -1240,7 +1243,67 @@
+ 	return ARCHIVE_OK;
+ }
+ 
++static int archive_read_format_zip_read_data(struct archive_read *,
++    const void **, size_t *, int64_t *);
++
+ /*
++ * Kernir: reads the body of a symlink entry whose sizes follow it in a data
++ * descriptor (bit 3, compressed size 0 in the local header) through the
++ * entry's data path, which finds the end, consumes the descriptor and checks
++ * the CRC and sizes; the target is held in memory, so it has the 64 KiB bound
++ * of a sized link entry.
++ */
++static int
++zip_read_link_body(struct archive_read *a, struct zip *zip,
++    struct archive_string *as)
++{
++	const void *buff;
++	size_t size, total = 0;
++	int64_t offset;
++	int r;
++
++	archive_string_empty(as);
++	zip->entry_bytes_remaining = 0;
++	zip->reading_link_body = 1;
++	for (;;) {
++		r = archive_read_format_zip_read_data(a, &buff, &size, &offset);
++		if (r == ARCHIVE_EOF) {
++			r = ARCHIVE_OK;
++			break;
++		}
++		if (r != ARCHIVE_OK) {
++			/* The body did not reach its end (and a warning
++			 * skips the CRC update): not a usable target. */
++			if (r == ARCHIVE_WARN)
++				r = ARCHIVE_FATAL;
++			break;
++		}
++		/* Count raw bytes, NULs included (archive_strncat stops at
++		 * a NUL, so a body of zeros would never reach the cap); the
++		 * target is cut at its first NUL later, as upstream. */
++		if (size > 64 * 1024 - total) {
++			archive_set_error(&a->archive, ARCHIVE_ERRNO_MISC,
++			    "Zip file with oversized link entry");
++			r = ARCHIVE_FATAL;
++			break;
++		}
++		total += size;
++		if (size > 0 && archive_array_append(as, buff, size) == NULL) {
++			archive_set_error(&a->archive, ENOMEM,
++			    "Can't allocate memory for Symlink");
++			r = ARCHIVE_FATAL;
++			break;
++		}
++	}
++	zip->reading_link_body = 0;
++	if (r != ARCHIVE_OK)
++		return (r);
++	__archive_read_consume(a, zip->unconsumed);
++	zip->unconsumed = 0;
++	return (ARCHIVE_OK);
++}
++
++/*
+  * Assumes file pointer is at beginning of local file header.
+  */
+ static int
+@@ -1531,8 +1594,25 @@
+ 
+ 		// take into account link compression if any
+ 		size_t linkname_full_length = linkname_length;
+-		if (zip->entry->compression != 0)
++		if ((zip_entry->zip_flags & ZIP_LENGTH_AT_END)
++		    && zip_entry->compressed_size == 0
++		    && 0 == (zip_entry->zip_flags
++			& (ZIP_ENCRYPTED | ZIP_STRONG_ENCRYPTED)))
+ 		{
++			/* Kernir: the target is the body before the data
++			 * descriptor; upstream read none of it (stored)
++			 * or the first decoded chunk (compressed) */
++			int status = zip_read_link_body(a, zip,
++			    &zip->link_body);
++			if (status < ARCHIVE_WARN)
++				return (status);
++			if (status == ARCHIVE_WARN)
++				ret = ARCHIVE_WARN;
++			p = zip->link_body.s != NULL ? zip->link_body.s : "";
++			linkname_full_length = archive_strlen(&zip->link_body);
++		}
++		else if (zip->entry->compression != 0)
++		{
+ 			// symlink target string appeared to be compressed
+ 			int status = ARCHIVE_FATAL;
+ 			const void *uncompressed_buffer = NULL;
+@@ -3573,8 +3653,10 @@
+ 	if (zip->end_of_entry)
+ 		return (ARCHIVE_EOF);
+ 
+-	/* Return EOF immediately if this is a non-regular file. */
+-	if (AE_IFREG != (zip->entry->mode & AE_IFMT))
++	/* Return EOF immediately if this is a non-regular file
++	 * (Kernir: unless zip_read_link_body reads a symlink's body). */
++	if (AE_IFREG != (zip->entry->mode & AE_IFMT)
++	    && !zip->reading_link_body)
+ 		return (ARCHIVE_EOF);
+ 
+ 	__archive_read_consume(a, zip->unconsumed);
+@@ -3752,6 +3834,7 @@
+ 	free(zip->erd);
+ 	free(zip->v_data);
+ 	archive_string_free(&zip->format_name);
++	archive_string_free(&zip->link_body);
+ 	free(zip);
+ 	a->format->data = NULL;
+ 	return (ARCHIVE_OK);

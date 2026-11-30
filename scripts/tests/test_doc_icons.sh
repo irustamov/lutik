@@ -23,9 +23,10 @@ di_master_arts() {
   done | sort
 }
 
-# The KernirMac target block of project.yml (up to the next target).
+# The Mac app body of project.yml: the KernirMacApp target template (KernirMac and KernirMacDirect both
+# use it), up to the next template, target or top-level key.
 di_mac_target() {
-  awk '/^  KernirMac:$/ { on = 1; next } on && /^  [A-Za-z]/ { exit } on' "$DI_PROJECT_YML"
+  awk '/^  KernirMacApp:$/ { on = 1; next } on && /^(  )?[A-Za-z]/ { exit } on' "$DI_PROJECT_YML"
 }
 
 test_doc_icons_filelists_match_masters() {

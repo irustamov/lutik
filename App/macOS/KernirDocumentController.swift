@@ -118,16 +118,18 @@ final class KernirDocumentController: NSDocumentController {
         callback(delegate, selector, controller, didReviewAll, contextInfo)
     }
 
-    /// Whether `url` lies inside the temporary folder. Compares both the folder as given and with
-    /// symlinks resolved, since a deleted file's path can't be resolved; /var, /tmp and /etc are
-    /// spelled /private/… on both sides, as resolving does for a path that exists.
+    /// Whether `url` lies inside the temporary folder or the Open With copies' folder (`OpenedFiles.openWithFolder`).
+    /// Compares both the folder as given and with symlinks resolved, since a deleted file's path can't be resolved;
+    /// /var, /tmp and /etc are spelled /private/… on both sides, as resolving does for a path that exists.
     nonisolated static func isTemporary(_ url: URL,
-                                        temporaryDirectory: URL = FileManager.default.temporaryDirectory) -> Bool {
+                                        temporaryDirectory: URL = FileManager.default.temporaryDirectory,
+                                        openWithFolder: URL? = OpenedFiles.openWithFolder) -> Bool {
         let path = privateSpelling(url.standardizedFileURL.pathComponents)
         let resolvedPath = privateSpelling(url.standardizedFileURL.resolvingSymlinksInPath().pathComponents)
-        let bases = [temporaryDirectory.standardizedFileURL.pathComponents,
-                     temporaryDirectory.standardizedFileURL.resolvingSymlinksInPath().pathComponents]
-            .map(privateSpelling)
+        let bases = ([temporaryDirectory] + (openWithFolder.map { [$0] } ?? [])).flatMap { folder in
+            [folder.standardizedFileURL.pathComponents,
+             folder.standardizedFileURL.resolvingSymlinksInPath().pathComponents]
+        }.map(privateSpelling)
         return bases.contains { base in
             [path, resolvedPath].contains { $0.count > base.count && Array($0.prefix(base.count)) == base }
         }

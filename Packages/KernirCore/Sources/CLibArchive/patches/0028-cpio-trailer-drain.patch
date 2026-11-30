@@ -1,0 +1,185 @@
+Kernir patch 0028: cpio, lha, iso9660, rar and streaming zip read a compressed stream to its end at their end of archive, so the filter's trailer check runs
+
+Upstream: libarchive 3.8.10, libarchive/archive_read.c and archive_read_private.h (a new
+__archive_read_kernir_drain_filters), archive_read_support_format_cpio.c (archive_read_format_cpio_read_header,
+the TRAILER!!! branch), archive_read_support_format_lha.c (archive_read_format_lha_read_header, both
+end-of-archive returns), archive_read_support_format_iso9660.c (archive_read_format_iso9660_read_header, after
+next_entry_seek), archive_read_support_format_rar.c (archive_read_format_rar_read_header, the
+end-of-archive block) and archive_read_support_format_zip.c (archive_read_format_zip_streamable_read_header,
+the central directory and end record signatures). Applies on top of 0001-0027.
+
+A compressed archive's stream check (gzip CRC32/ISIZE, the bzip2 stream CRC, the xz stream footer) sits after
+the archive's own end marker. Patch 0006 drains the stream after tar's end-of-archive blocks; the other formats
+Kernir reads through a filter returned ARCHIVE_EOF at their end marker without another read, and 0006's gzip
+filter hands out the output of the read that met a bad trailer and fails only the next read. So a .cpio.gz,
+.iso.gz, .lzh.gz, .rar.gz or .zip.gz whose last member is larger than the bidders' read-ahead (a 300 KB
+incompressible file) listed, extracted and repacked with a bad CRC32 or ISIZE without an error. Now each of
+them, at its end of archive (cpio: TRAILER!!!; lha: the 0 end byte, or input ending before a full header;
+iso9660: no entry left; rar: the end-of-archive block; streaming zip: a central directory or
+end-of-central-directory signature, which stay unparsed), calls __archive_read_kernir_drain_filters: when the
+format reads through a filter (a->filter->upstream != NULL: any compression filter, uudecode, rpm, or a chain of
+them; the client reader alone has no upstream), it reads and discards the rest of the filter's output, exactly
+as 0006's loop in tar does, so the top filter reaches its end and checks its trailer; a filter error there is
+ARCHIVE_FATAL with the filter's message. The drain has 0006's bound: only filtered input is drained (to the end
+of what the filters themselves accept: concatenated streams, xz stream padding, zstd skippable frames, zero
+padding after a stream), and a plain archive stops at its end marker as upstream does, so a long or endless tail
+is not read. Bytes after the end marker are never parsed. The seekable zip reader (plain files) and tar (0006's
+own loop) are unchanged.
+
+Apply from Sources/CLibArchive: patch -p1 < patches/0028-cpio-trailer-drain.patch
+
+--- a/libarchive/archive_read.c
++++ b/libarchive/archive_read.c
+@@ -167,6 +167,34 @@
+ 		return (UINT64_MAX);
+ 	return (per * entries > a->kernir_names_bytes ?
+ 	    per * entries : a->kernir_names_bytes);
++}
++
++/*
++ * Kernir patch 0028: tar's drain at its end blocks (patch 0006), shared by
++ * the cpio, lha, iso9660, rar and streaming zip readers at their end of
++ * archive.
++ * When the format reads through a filter (gzip, bzip2, xz, uu, ...; the
++ * client reader alone has no upstream), read and discard the rest of the
++ * stream, so the top filter reaches its end and checks its trailer. A filter
++ * error (a bad gzip CRC, a truncated stream) is ARCHIVE_FATAL with the
++ * filter's message. Unfiltered input is not read: a plain archive stops at
++ * its end marker, however long what follows.
++ */
++int
++__archive_read_kernir_drain_filters(struct archive_read *a)
++{
++	const void *h;
++	ssize_t rest;
++
++	while (a->filter != NULL && a->filter->upstream != NULL) {
++		h = __archive_read_ahead(a, 1, &rest);
++		if (rest < 0)
++			return (ARCHIVE_FATAL);
++		if (h == NULL || rest == 0)
++			break;
++		__archive_read_consume(a, rest);
++	}
++	return (ARCHIVE_OK);
+ }
+ 
+ /*
+--- a/libarchive/archive_read_private.h
++++ b/libarchive/archive_read_private.h
+@@ -277,6 +277,10 @@
+  * entries), UINT64_MAX where the product would overflow. */
+ uint64_t __archive_read_kernir_names_allowance(struct archive_read *,
+     uint64_t entries);
++/* Kernir patch 0028: at a format's end of archive, read and discard the rest
++ * of a filtered stream so the filters check their trailers; ARCHIVE_FATAL
++ * with the filter's message on a filter error. No-op on unfiltered input. */
++int __archive_read_kernir_drain_filters(struct archive_read *);
+ 
+ /*
+  * Kernir patch 0026: every liblzma decoder the readers set up (xz and lzip
+--- a/libarchive/archive_read_support_format_cpio.c
++++ b/libarchive/archive_read_support_format_cpio.c
+@@ -450,6 +450,10 @@
+ 	/* Compare name to "TRAILER!!!" to test for end-of-archive. */
+ 	if (is_trailer) {
+ 		/* TODO: Store file location of start of block. */
++		/* Kernir patch 0028: read a filtered stream to its end so
++		 * the filter checks its trailer; a plain cpio stops here. */
++		if (__archive_read_kernir_drain_filters(a) != ARCHIVE_OK)
++			return (ARCHIVE_FATAL);
+ 		archive_clear_error(&a->archive);
+ 		return (ARCHIVE_EOF);
+ 	}
+--- a/libarchive/archive_read_support_format_iso9660.c
++++ b/libarchive/archive_read_support_format_iso9660.c
+@@ -1388,6 +1388,11 @@
+ 	file = NULL;/* Eliminate a warning. */
+ 	/* Get the next entry that appears after the current offset. */
+ 	r = next_entry_seek(a, iso9660, &file);
++	/* Kernir patch 0028: after the last entry, read a filtered stream to
++	 * its end so the filter checks its trailer; a plain image stops. */
++	if (r == ARCHIVE_EOF &&
++	    __archive_read_kernir_drain_filters(a) != ARCHIVE_OK)
++		return (ARCHIVE_FATAL);
+ 	if (r != ARCHIVE_OK)
+ 		return (r);
+ 
+--- a/libarchive/archive_read_support_format_lha.c
++++ b/libarchive/archive_read_support_format_lha.c
+@@ -496,8 +496,13 @@
+ 		 * the mark of the end of the archive.
+ 		 */
+ 		signature = __archive_read_ahead(a, sizeof(signature[0]), NULL);
+-		if (signature == NULL || signature[0] == 0)
++		if (signature == NULL || signature[0] == 0) {
++			/* Kernir patch 0028: read a filtered stream to its
++			 * end so the filter checks its trailer. */
++			if (__archive_read_kernir_drain_filters(a) != ARCHIVE_OK)
++				return (ARCHIVE_FATAL);
+ 			return (ARCHIVE_EOF);
++		}
+ 		return (truncated_error(a));
+ 	}
+ 
+@@ -514,8 +519,13 @@
+ 		signature = p;
+ 	}
+ 	/* signature[0] == 0 means the end of an LHa archive file. */
+-	if (signature[0] == 0)
++	if (signature[0] == 0) {
++		/* Kernir patch 0028: read a filtered stream to its end so
++		 * the filter checks its trailer; a plain lha stops here. */
++		if (__archive_read_kernir_drain_filters(a) != ARCHIVE_OK)
++			return (ARCHIVE_FATAL);
+ 		return (ARCHIVE_EOF);
++	}
+ 
+ 	/*
+ 	 * Check the header format and method type.
+--- a/libarchive/archive_read_support_format_rar.c
++++ b/libarchive/archive_read_support_format_rar.c
+@@ -1088,8 +1088,13 @@
+         return (ARCHIVE_FATAL);
+ #endif
+       }
+-      if (head_type == ENDARC_HEAD)
++      if (head_type == ENDARC_HEAD) {
++        /* Kernir patch 0028: read a filtered stream to its end so
++         * the filter checks its trailer; a plain rar stops here. */
++        if (__archive_read_kernir_drain_filters(a) != ARCHIVE_OK)
++          return (ARCHIVE_FATAL);
+         return (ARCHIVE_EOF);
++      }
+       break;
+ 
+     case NEWSUB_HEAD:
+--- a/libarchive/archive_read_support_format_zip.c
++++ b/libarchive/archive_read_support_format_zip.c
+@@ -3953,15 +3953,19 @@
+ 			       * and may not help with regular file
+ 			       * permissions, either.  <sigh>
+                                */
+-                              if (p[2] == '\001' && p[3] == '\002') {
++                              /* Kernir patch 0028: at the central
++                               * directory or the end record, read a
++                               * filtered stream to its end so the
++                               * filter checks its trailer; neither is
++                               * parsed. A plain zip stops here. */
++                              if ((p[2] == '\001' && p[3] == '\002')
++                                  || (p[2] == '\005' && p[3] == '\006')
++                                  || (p[2] == '\006' && p[3] == '\006')) {
++                                      if (__archive_read_kernir_drain_filters(a)
++                                          != ARCHIVE_OK)
++                                              return (ARCHIVE_FATAL);
+                                       return (ARCHIVE_EOF);
+                               }
+-
+-                              /* End of central directory?  Must be an
+-                               * empty archive. */
+-                              if ((p[2] == '\005' && p[3] == '\006')
+-                                  || (p[2] == '\006' && p[3] == '\006'))
+-                                      return (ARCHIVE_EOF);
+ 			}
+ 			++p;
+ 			++skipped;

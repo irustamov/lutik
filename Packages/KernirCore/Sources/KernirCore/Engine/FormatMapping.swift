@@ -58,8 +58,13 @@ func undecryptableError(format: ArchiveFormat, zipStrongEncryption: Bool) -> Arc
 /// 7z coder failures that no password changes, checked before any password rule on both the data and the
 /// header path: a crypto coder other than 7zAES ("Crypto codec not supported yet") or an AES folder past the
 /// supported coder graph ("Unsupported form of 7zAES streams") cannot be decrypted, and malformed or
-/// unsupported-cost 7zAES properties ("... AES coder properties") are damage. Nil for any other message.
+/// unsupported-cost 7zAES properties ("... AES coder properties") are damage, as is a coder refused by Kernir's
+/// decoder memory limit (patches 0026/0027: an LZMA dictionary or a PPMd model too large, whatever the password).
+/// Nil for any other message.
 func sevenZipCoderFailure(_ error: ArchiveError, message: String) -> ArchiveError? {
+    if message.contains(KERNIR_LZMA_MEMLIMIT_MESSAGE) || message.contains(KERNIR_PPMD_MEMLIMIT_MESSAGE) {
+        return error
+    }
     let m = message.lowercased()
     if m.contains("crypto codec not supported") || m.contains("unsupported form of 7zaes streams") {
         return .unsupportedEncryption(.sevenZip)

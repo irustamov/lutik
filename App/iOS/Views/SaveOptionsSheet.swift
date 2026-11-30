@@ -108,13 +108,29 @@ struct SaveOptionsSheet: View {
     let onConfirm: (ArchiveSaveSettings) -> Void
     @State private var settings: ArchiveSaveSettings
     @State private var showsAdvanced = false
+    /// The app's "test before replacing the original" setting (`TestBeforeReplaceSettings`), for every archive:
+    /// the picker's choice, stored only by Create / Save (`confirm`); Cancel keeps the stored one.
+    @State private var testBeforeReplace: TestBeforeReplacePolicy
+    /// Where `testBeforeReplace` is read and stored.
+    private let defaults: UserDefaults
 
-    init(purpose: Purpose, settings: ArchiveSaveSettings, onCancel: @escaping () -> Void,
-         onConfirm: @escaping (ArchiveSaveSettings) -> Void) {
+    init(purpose: Purpose, settings: ArchiveSaveSettings, defaults: UserDefaults = .standard,
+         onCancel: @escaping () -> Void, onConfirm: @escaping (ArchiveSaveSettings) -> Void) {
         self.purpose = purpose
         self.onCancel = onCancel
         self.onConfirm = onConfirm
+        self.defaults = defaults
         _settings = State(initialValue: settings)
+        _testBeforeReplace = State(initialValue: TestBeforeReplaceSettings(defaults: defaults).policy)
+    }
+
+    /// Create / Save: stores the picker's "Before replacing an archive" choice when it changed (left unset,
+    /// Ask stays the default), then hands the settings on.
+    static func confirm(_ settings: ArchiveSaveSettings, testBeforeReplace: TestBeforeReplacePolicy,
+                        defaults: UserDefaults, onConfirm: (ArchiveSaveSettings) -> Void) {
+        let stored = TestBeforeReplaceSettings(defaults: defaults)
+        if stored.policy != testBeforeReplace { stored.policy = testBeforeReplace }
+        onConfirm(settings)
     }
 
     /// Create / Save is enabled: a writable format and nothing to fix (a password and its
@@ -135,6 +151,19 @@ struct SaveOptionsSheet: View {
                 ForEach(SaveOptionsLayout.sections(for: settings), id: \.kind) { section in
                     view(for: section)
                 }
+                Section {
+                    Picker(String(localized: "Before replacing an archive",
+                                  comment: "Save options sheet: label of the picker for whether a save tests the original archive before writing over it (Ask, Always Test, Never Test). Applies to every archive."),
+                           selection: $testBeforeReplace) {
+                        Text("Ask", comment: "Before replacing an archive: ask whether to test the original before a save replaces it.")
+                            .tag(TestBeforeReplacePolicy.ask)
+                        Text("Always Test", comment: "Alert before a save replaces the original archive: tests the original now and before every later save, then saves if it has no damage. Also a choice of the “Before replacing an archive” picker.")
+                            .tag(TestBeforeReplacePolicy.alwaysTest)
+                        Text("Never Test", comment: "Before replacing an archive: save over the original without testing it.")
+                            .tag(TestBeforeReplacePolicy.neverTest)
+                    }
+                    .accessibilityIdentifier("saveTestBeforeReplace")
+                }
             }
             .navigationTitle(title)
             .navigationBarTitleDisplayMode(.inline)
@@ -144,7 +173,10 @@ struct SaveOptionsSheet: View {
                         .keyboardShortcut(.cancelAction)
                 }
                 ToolbarItem(placement: .confirmationAction) {
-                    Button(confirmTitle, role: Self.confirmRole) { onConfirm(settings) }
+                    Button(confirmTitle, role: Self.confirmRole) {
+                        Self.confirm(settings, testBeforeReplace: testBeforeReplace, defaults: defaults,
+                                     onConfirm: onConfirm)
+                    }
                         .keyboardShortcut(.defaultAction)
                         .disabled(!Self.canConfirm(settings))
                 }

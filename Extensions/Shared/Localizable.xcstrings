@@ -109,6 +109,30 @@
         }
       }
     },
+    "Back" : {
+      "comment" : "Quick Look button above an opened inner archive: returns to the archive that contains it.",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Back"
+          }
+        }
+      }
+    },
+    "Can't preview this archive" : {
+      "comment" : "Quick Look placeholder title when an archive inside the previewed archive, which the user opened, can't be read.",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Can't preview this archive"
+          }
+        }
+      }
+    },
     "Empty archive" : {
       "comment" : "Quick Look placeholder title for an archive with no entries.",
       "extractionState" : "manual",
@@ -117,6 +141,30 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "Empty archive"
+          }
+        }
+      }
+    },
+    "Free up %@ and try again." : {
+      "comment" : "Quick Look placeholder description under “There isn't enough free space to preview this item.”. %@ = how much more free space the preview needs, as a file size (e.g. “1.2 GB”).",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Free up %@ and try again."
+          }
+        }
+      }
+    },
+    "Free up some space and try again." : {
+      "comment" : "Quick Look placeholder description under “There isn't enough free space to preview this item.” when the missing amount is unknown.",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Free up some space and try again."
           }
         }
       }
@@ -133,6 +181,18 @@
         }
       }
     },
+    "Loading archive" : {
+      "comment" : "Quick Look VoiceOver label of the spinner shown while an archive inside the previewed archive, which the user opened, is extracted and read.",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Loading archive"
+          }
+        }
+      }
+    },
     "Name" : {
       "comment" : "Quick Look column title: file or folder name. The preview hides the header row.",
       "extractionState" : "manual",
@@ -145,6 +205,18 @@
         }
       }
     },
+    "Open" : {
+      "comment" : "Quick Look VoiceOver action on a row that is an archive: shows that archive's contents in the preview.",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Open"
+          }
+        }
+      }
+    },
     "Open in Lutik to see everything." : {
       "comment" : "Quick Look placeholder description under the split-archive title and under the “Archive too large to preview” title. Lutik is the app name.",
       "extractionState" : "manual",
@@ -153,6 +225,18 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "Open in Lutik to see everything."
+          }
+        }
+      }
+    },
+    "Open it in Lutik to see what's inside." : {
+      "comment" : "Quick Look placeholder description under “Can't preview this archive” (an archive inside the previewed archive, which the user opened). “it” is that inner archive. Lutik is the app name.",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Open it in Lutik to see what's inside."
           }
         }
       }
@@ -189,6 +273,18 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "Size"
+          }
+        }
+      }
+    },
+    "There isn't enough free space to preview this item." : {
+      "comment" : "Quick Look placeholder title when an archive inside the previewed archive, which the user opened, can't be extracted because the disk holding the temporary folder has too little free space for it.",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "There isn't enough free space to preview this item."
           }
         }
       }

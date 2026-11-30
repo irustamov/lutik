@@ -1,6 +1,8 @@
 import Testing
 import AppKit
+import SwiftUI
 import UniformTypeIdentifiers
+import CryptoKit
 @testable import Kernir
 import KernirCore
 import os
@@ -31,6 +33,8 @@ private final class FakeEngine: Sendable {
         case encrypted7z(String)
         /// A 7z whose every open reports `.wrongPassword` (damage in the first encrypted file).
         case alwaysWrongPassword
+        /// An archive in a format Kernir only reads (RAR, ISO…); once written, the written format.
+        case readOnly(ArchiveFormat)
     }
 
     enum WriteBehavior: Sendable {
@@ -55,10 +59,46 @@ private final class FakeEngine: Sendable {
         var writeBehavior: WriteBehavior
         var writes: [WriteCall] = []
         var opens = 0
+        /// When set, what a successful open lists instead of the sample archive's entries.
+        var entries: [ArchiveEntry]?
         /// What the file on disk now holds: the format of the last successful write.
         var writtenFormat: ArchiveFormat?
         /// When set, every open waits here first.
         var gate: Gate?
+        /// When set, a successful `.succeed` open's reader tests with it; nil: `FakeReader` (no test).
+        var test: TestBehavior?
+        var tests = 0
+    }
+
+    /// What a reader's `test(progress:)` does.
+    enum TestBehavior: Sendable {
+        case report(ArchiveTestReport)
+        /// Waits for the gate (cancelled or not), then returns the report.
+        case gated(Gate, ArchiveTestReport)
+    }
+
+    var test: TestBehavior? {
+        get { state.withLock { $0.test } }
+        set { state.withLock { $0.test = newValue } }
+    }
+
+    /// How many times a reader's test ran.
+    var tests: Int { state.withLock { $0.tests } }
+
+    fileprivate func runTest() async -> ArchiveTestReport {
+        let behavior = state.withLock { state in
+            state.tests += 1
+            return state.test
+        }
+        switch behavior {
+        case .report(let report)?:
+            return report
+        case .gated(let gate, let report)?:
+            await gate.pass()
+            return report
+        case nil:
+            return ArchiveTestReport(checkedCount: 0, failures: [], notChecked: [], coverage: .dataChecksums)
+        }
     }
 
     private let state: OSAllocatedUnfairLock<State>
@@ -76,6 +116,12 @@ private final class FakeEngine: Sendable {
     /// How many times `open` ran.
     var opens: Int { state.withLock { $0.opens } }
 
+    /// What a successful open lists (nil: the sample archive's entries), such as the names a save wrote.
+    var entries: [ArchiveEntry]? {
+        get { state.withLock { $0.entries } }
+        set { state.withLock { $0.entries = newValue } }
+    }
+
     /// Holds every open (before it counts in `opens`) until the test opens the gate, so a test can
     /// act while an open is in flight without depending on timing.
     var gate: Gate? {
@@ -90,7 +136,9 @@ private final class FakeEngine: Sendable {
         } ?? .zip
         switch behavior {
         case .succeed:
-            return FakeReader(entries: SampleArchive().entries, format: format, url: url)
+            let reader = FakeReader(entries: entries ?? SampleArchive().entries, format: format, url: url)
+            if test == nil { return reader }
+            return TestedFakeReader(base: reader, engine: self)
         case .fail(let error):
             throw error
         case .requirePassword(let expected, let encryption):
@@ -118,6 +166,9 @@ private final class FakeEngine: Sendable {
         case .alwaysWrongPassword:
             guard password != nil else { throw ArchiveError.passwordRequired }
             throw ArchiveError.wrongPassword
+        case .readOnly(let readOnly):
+            let written = state.withLock { $0.writtenFormat }
+            return FakeReader(entries: entries ?? SampleArchive().entries, format: written ?? readOnly, url: url)
         }
     }
 
@@ -153,6 +204,35 @@ private final class FakeEngine: Sendable {
                 progress?(1, nil)
             }
         )
+    }
+}
+
+/// A `FakeReader` whose `test(progress:)` answers from its engine's `test`.
+private struct TestedFakeReader: ArchiveReading {
+    let base: FakeReader
+    let engine: FakeEngine
+
+    var url: URL { base.url }
+    var volumeURLs: [URL] { base.volumeURLs }
+    var format: ArchiveFormat { base.format }
+    var entries: [ArchiveEntry] { base.entries }
+    var isEncrypted: Bool { base.isEncrypted }
+    var encryption: ArchiveEncryption { base.encryption }
+    var compressionMethod: ArchiveCompressionMethod? { base.compressionMethod }
+    var nameEncoding: ArchiveNameEncoding { base.nameEncoding }
+    var legacyNameEncoding: String.Encoding? { base.legacyNameEncoding }
+    var comment: ArchiveComment? { base.comment }
+
+    func extract(_ paths: [String]?, to directory: URL, progress: ArchiveProgressHandler?) async throws {
+        try await base.extract(paths, to: directory, progress: progress)
+    }
+
+    func extractToTemporaryFile(_ path: String) async throws -> URL {
+        try await base.extractToTemporaryFile(path)
+    }
+
+    func test(progress: ArchiveProgressHandler?) async throws -> ArchiveTestReport {
+        await engine.runTest()
     }
 }
 
@@ -199,6 +279,27 @@ private final class Gate: Sendable {
 
 // MARK: - Tests
 
+/// Counts `ArchiveDocument.beep` while it is installed, so a refused command is heard by the test, not the room.
+@MainActor
+private final class BeepCounter {
+    private(set) var count = 0
+    private let saved = ArchiveDocument.beep
+
+    init() { ArchiveDocument.beep = { [unowned self] in count += 1 } }
+
+    func restore() { ArchiveDocument.beep = saved }
+}
+
+/// Takes AppKit's answer to `save(withDelegate:didSave:contextInfo:)`.
+@MainActor
+private final class SaveAnswers: NSObject {
+    var answers: [Bool] = []
+
+    @objc func document(_ document: NSDocument, didSave: Bool, contextInfo: UnsafeMutableRawPointer?) {
+        answers.append(didSave)
+    }
+}
+
 /// Serialized: the tests swap the process-wide `ArchiveDocument.engine`.
 @Suite(.serialized) @MainActor
 struct ArchiveDocumentTests {
@@ -240,9 +341,19 @@ struct ArchiveDocumentTests {
     }
 
     /// Runs `body` with `fake` installed, then restores the live engine.
-    private func withEngine<T>(_ fake: FakeEngine, _ body: () async throws -> T) async rethrows -> T {
+    /// The "test before replacing" setting is `policy`, in a suite of its own (Never Test: no question, no test).
+    private func withEngine<T>(_ fake: FakeEngine, testBeforeReplace policy: TestBeforeReplacePolicy = .neverTest,
+                               _ body: () async throws -> T) async rethrows -> T {
         ArchiveDocument.engine = fake.engine
-        defer { ArchiveDocument.engine = .live }
+        let (defaults, suite) = makeTestDefaults("ArchiveDocumentTests")
+        TestBeforeReplaceSettings(defaults: defaults).policy = policy
+        ArchiveDocument.testBeforeReplaceDefaults = defaults
+        defer {
+            ArchiveDocument.engine = .live
+            ArchiveDocument.testBeforeReplaceDefaults = .standard
+            ArchiveDocument.testBeforeReplaceAnswer = nil
+            removeTestDefaults(defaults, suite: suite)
+        }
         return try await body()
     }
 
@@ -573,6 +684,94 @@ struct ArchiveDocumentTests {
             #expect(document.model?.reader?.volumeURLs.count == 1)
             #expect(document.model?.isEditable == true)
             #expect(document.writableTypes(for: .saveOperation) == all)
+        }
+    }
+
+    /// An inner archive's untitled copy names its parent in the subtitle until Save As gives it a file of its own.
+    @Test func saveAsDropsTheParentFromTheSubtitle() async throws {
+        let url = try makeArchiveFile()
+        let destination = FileManager.default.temporaryDirectory
+            .appendingPathComponent("ArchiveDocumentTests-\(UUID().uuidString).zip")
+        defer {
+            for file in [url, destination] { try? FileManager.default.removeItem(at: file) }
+        }
+        try await withEngine(FakeEngine(.succeed)) {
+            let document = try ArchiveDocument(contentsOf: url, ofType: "public.zip-archive")
+            document.nestedOrigin = ArchiveDocument.NestedOrigin(parentName: "outer.zip", entryPath: "a/inner.zip")
+            #expect(document.state.nestedParentName == "outer.zip")
+            try await document.save(to: destination, ofType: "public.zip-archive", for: .saveAsOperation)
+            #expect(document.fileURL == destination)
+            #expect(document.state.nestedParentName == nil)
+            let subtitle = ArchiveWindowView.subtitle(format: .zip, fileType: nil, fileSize: nil, isEdited: false,
+                                                      parentName: document.state.nestedParentName)
+            #expect(!subtitle.contains("— in"))
+        }
+    }
+
+    /// While another operation runs, such as a nested archive's open still waiting out its "Opening…" sheet's
+    /// delay, Save and Save As are off and a save writes nothing: its own sheet would take the place the
+    /// waiting one shows in, and that open would run with no sheet or Cancel.
+    @Test func saveWaitsWhileAnOperationRuns() async throws {
+        let url = try makeArchiveFile()
+        let destination = FileManager.default.temporaryDirectory
+            .appendingPathComponent("ArchiveDocumentTests-\(UUID().uuidString).zip")
+        defer {
+            try? FileManager.default.removeItem(at: url)
+            try? FileManager.default.removeItem(at: destination)
+        }
+        let fake = FakeEngine(.succeed)
+        try await withEngine(fake) {
+            let document = try ArchiveDocument(contentsOf: url, ofType: "public.zip-archive")
+            let save = NSMenuItem(title: "", action: #selector(NSDocument.save(_:)), keyEquivalent: "")
+            let saveAs = NSMenuItem(title: "", action: #selector(NSDocument.saveAs(_:)), keyEquivalent: "")
+            #expect(document.validateUserInterfaceItem(saveAs))
+
+            document.state.isAwaitingProgress = true
+            #expect(!document.validateUserInterfaceItem(save))
+            #expect(!document.validateUserInterfaceItem(saveAs))
+            await #expect(throws: CocoaError.self) {
+                try await document.save(to: destination, ofType: "public.zip-archive", for: .saveAsOperation)
+            }
+            #expect(fake.writes.isEmpty)
+            #expect(document.fileURL == url)
+            #expect(document.state.progress == nil)
+
+            document.state.isAwaitingProgress = false
+            #expect(document.validateUserInterfaceItem(saveAs))
+        }
+    }
+
+    /// A save through `save(withDelegate:)` (what AppKit's "Save" answer on a close calls) while an operation runs
+    /// is refused: it reports "not saved" (`didSave` false, which `canClose` takes as "don't close"), beeps once,
+    /// writes nothing and shows no error. `canClose` itself is not driven here.
+    @Test func saveWithDelegateWhileAnOperationRunsReportsNotSavedAndBeepsOnce() async throws {
+        let url = try makeArchiveFile()
+        defer { try? FileManager.default.removeItem(at: url) }
+        let answers = SaveAnswers()
+        let beeps = BeepCounter()
+        defer { beeps.restore() }
+        defer { withExtendedLifetime(answers) {} }
+        let fake = FakeEngine(.succeed)
+        try await PresentedErrors.expectingNone {
+            try await withEngine(fake) {
+                let document = try ArchiveDocument(contentsOf: url, ofType: "public.zip-archive")
+                document.state.isAwaitingProgress = true
+
+                document.save(withDelegate: answers,
+                              didSave: #selector(SaveAnswers.document(_:didSave:contextInfo:)), contextInfo: nil)
+                // About two seconds at most.
+                for _ in 0..<400 where answers.answers.isEmpty {
+                    try? await Task.sleep(for: .milliseconds(5))
+                }
+                #expect(answers.answers == [false])
+                #expect(beeps.count == 1)
+                // No answer yet: one that comes later must not reach a freed catcher and crash the run.
+                if answers.answers.isEmpty { _ = Unmanaged.passRetained(answers) }
+                #expect(fake.writes.isEmpty)
+                #expect(document.fileURL == url)
+                #expect(document.state.progress == nil)
+                #expect(document.state.isAwaitingProgress)
+            }
         }
     }
 
@@ -1249,11 +1448,12 @@ struct ArchiveDocumentTests {
             let category = try #require(entry["NSPrivacyAccessedAPIType"] as? String)
             reasons[category] = Set(entry["NSPrivacyAccessedAPITypeReasons"] as? [String] ?? [])
         }
-        #expect(accessed.count == 3)
+        #expect(accessed.count == 4)
         #expect(reasons == [
             "NSPrivacyAccessedAPICategoryUserDefaults": ["CA92.1"],
             "NSPrivacyAccessedAPICategoryFileTimestamp": ["C617.1", "3B52.1"],
             "NSPrivacyAccessedAPICategoryDiskSpace": ["E174.1"],
+            "NSPrivacyAccessedAPICategorySystemBootTime": ["35F9.1"],
         ])
     }
 
@@ -2545,6 +2745,378 @@ struct ArchiveDocumentTests {
         }
     }
 
+    // MARK: - Test before replacing the original
+
+    private func damagedReport() -> ArchiveTestReport {
+        ArchiveTestReport(checkedCount: 2,
+                          failures: [ArchiveTestFailure(path: "README.md", error: .corrupted("CRC mismatch"),
+                                                        sameBlockPaths: [])],
+                          notChecked: [], coverage: .dataChecksums)
+    }
+
+    /// An edited document with a window on screen (sheets attach only there) and a watched opened copy.
+    private func editedDocumentWithWindow(_ url: URL, added: URL) async throws
+        -> (document: ArchiveDocument, window: NSWindow, copy: URL) {
+        let document = try ArchiveDocument(contentsOf: url, ofType: "public.zip-archive")
+        document.makeWindowControllers()
+        let window = try #require(document.windowControllers.first?.window)
+        window.alphaValue = 0
+        window.orderFront(nil)
+        let copy = try await watchedCopy(in: document).url
+        try #require(document.model).add([added], to: "")
+        // The model's add doesn't mark the document; its actions' undo registration does.
+        document.updateChangeCount(.changeDone)
+        #expect(document.isDocumentEdited)
+        return (document, window, copy)
+    }
+
+    private func expectUserCancelled(_ result: Result<Void, any Error>) {
+        guard case .failure(let error) = result else {
+            Issue.record("the save went on")
+            return
+        }
+        #expect((error as? CocoaError)?.code == .userCancelled)
+    }
+
+    /// Always Test, damage: the original stays as it was (nothing written), the document stays edited, the
+    /// opened copy's baseline doesn't move, and the result sheet shows.
+    @Test func damagedOriginalIsKept() async throws {
+        let url = try makeArchiveFile()
+        let added = try makeFileToAdd()
+        defer {
+            try? FileManager.default.removeItem(at: url)
+            try? FileManager.default.removeItem(at: added)
+        }
+        let fake = FakeEngine(.succeed)
+        fake.test = .report(damagedReport())
+        try await withEngine(fake, testBeforeReplace: .alwaysTest) {
+            let (document, window, copy) = try await editedDocumentWithWindow(url, added: added)
+            defer { document.close() }
+            let generation = try #require(document.model).snapshotGeneration
+            let files = document.openedFiles.files
+            let baseline = document.openedFiles.baseline(of: copy)
+
+            let result = await Task {
+                try await document.save(to: url, ofType: "public.zip-archive", for: .saveOperation)
+            }.result
+            expectUserCancelled(result)
+
+            #expect(fake.tests == 1)
+            #expect(fake.writes.isEmpty)
+            #expect(document.isDocumentEdited)
+            #expect(document.model?.snapshotGeneration == generation)
+            #expect(document.openedFiles.files == files)
+            #expect(document.openedFiles.baseline(of: copy) == baseline)
+            // The result sheet, not the "Testing …" sheet on its way out.
+            try await waitUntil {
+                window.attachedSheet?.contentViewController is NSHostingController<ArchiveTestResultSheet>
+            }
+            #expect(document.state.progress == nil)
+            if let sheet = window.attachedSheet { window.endSheet(sheet) }
+        }
+    }
+
+    private func cleanReport() -> ArchiveTestReport {
+        ArchiveTestReport(checkedCount: 7, failures: [], notChecked: [], coverage: .dataChecksums)
+    }
+
+    /// Always Test: a change another app saves to an opened copy during the test goes in at once (nothing is
+    /// held before the save begins) and the save writes it; one during the save itself waits for the save and
+    /// goes in after it, against the saved archive.
+    @Test func changesDuringTheTestAndDuringTheSave() async throws {
+        try await PresentedErrors.expectingNone {
+            let url = try makeArchiveFile()
+            let added = try makeFileToAdd()
+            defer {
+                try? FileManager.default.removeItem(at: url)
+                try? FileManager.default.removeItem(at: added)
+            }
+            let fake = FakeEngine(.succeed)
+            let testGate = Gate()
+            let reopenGate = Gate()
+            defer {
+                testGate.open()
+                reopenGate.open()
+            }
+            fake.test = .gated(testGate, cleanReport())
+            try await withEngine(fake, testBeforeReplace: .alwaysTest) {
+                let (document, _, copy) = try await editedDocumentWithWindow(url, added: added)
+                defer { document.close() }
+                fake.gate = reopenGate
+                let saving = Task {
+                    try await document.save(to: url, ofType: "public.zip-archive", for: .saveOperation)
+                }
+                try await waitUntil { testGate.arrivals == 1 }
+                try Data("edited during the test".utf8).write(to: copy)
+                try await waitUntil { document.model?.item(at: "README.md")?.isPendingAddition == true }
+                #expect(!document.openedFiles.hasHeldChange(copy))
+                testGate.open()
+
+                // Written, with the Update; the reopen waits at its gate.
+                try await waitUntil { reopenGate.arrivals == 1 }
+                #expect(fake.writes.count == 1)
+                #expect(fake.writes.last?.changes.additions.count == 2)
+                try Data("edited during the save".utf8).write(to: copy)
+                try await waitUntil { document.openedFiles.hasHeldChange(copy) }
+                reopenGate.open()
+                try await saving.value
+
+                #expect(fake.tests == 1)
+                #expect(!document.openedFiles.hasHeldChange(copy))
+                #expect(document.model?.item(at: "README.md")?.isPendingAddition == true)
+                #expect(document.undoManager?.undoActionName == "Update “README.md”")
+                #expect(document.isDocumentEdited)
+            }
+        }
+    }
+
+    /// Always Test tests only before a save over the original: never for Save To or an autosave, even to the
+    /// original's own URL, nor for a Save As elsewhere.
+    @Test(arguments: zip([NSDocument.SaveOperationType.saveAsOperation, .saveToOperation, .autosaveElsewhereOperation],
+                         [false, true, true]))
+    func otherSavesAreNotTested(_ operation: NSDocument.SaveOperationType, toOriginal: Bool) async throws {
+        let url = try makeArchiveFile()
+        let added = try makeFileToAdd()
+        let elsewhere = url.deletingLastPathComponent().appendingPathComponent("\(UUID().uuidString).zip")
+        defer {
+            for file in [url, added, elsewhere] { try? FileManager.default.removeItem(at: file) }
+        }
+        let fake = FakeEngine(.succeed)
+        fake.test = .report(damagedReport())
+        try await withEngine(fake, testBeforeReplace: .alwaysTest) {
+            let (document, _, _) = try await editedDocumentWithWindow(url, added: added)
+            defer { document.close() }
+            try await document.save(to: toOriginal ? url : elsewhere, ofType: "public.zip-archive", for: operation)
+            #expect(fake.tests == 0)
+            #expect(fake.writes.count == 1)
+        }
+    }
+
+    /// Settings a Save As panel would hand over: the archive's own, with a password added.
+    private func passwordPanelOptions(_ document: ArchiveDocument) throws -> SavePanelOptions {
+        var settings = ArchiveSaveSettings(model: try #require(document.model))
+        settings.options.encryption = .aes256
+        settings.options.password = "pw"
+        settings.verifyPassword = "pw"
+        return SavePanelOptions(settings: settings)
+    }
+
+    /// Always Test, a Save As onto the original's own file (the panel's "Replace", say to add a password) with
+    /// damage: tested like ⌘S, the original is kept, and the document stays as it was before the panel.
+    @Test func saveAsOverTheOriginalIsTested() async throws {
+        let url = try makeArchiveFile()
+        let added = try makeFileToAdd()
+        defer {
+            try? FileManager.default.removeItem(at: url)
+            try? FileManager.default.removeItem(at: added)
+        }
+        let fake = FakeEngine(.succeed)
+        fake.test = .report(damagedReport())
+        try await withEngine(fake, testBeforeReplace: .alwaysTest) {
+            let (document, window, copy) = try await editedDocumentWithWindow(url, added: added)
+            defer { document.close() }
+            let model = try #require(document.model)
+            let generation = model.snapshotGeneration
+            let saveOptions = model.saveOptions
+            let files = document.openedFiles.files
+            let baseline = document.openedFiles.baseline(of: copy)
+            let opens = fake.opens
+            document.savePanelOptions = try passwordPanelOptions(document)
+
+            // Spelled through ".": still the original's own file.
+            let sameFile = url.deletingLastPathComponent().appendingPathComponent(".")
+                .appendingPathComponent(url.lastPathComponent)
+            let result = await Task {
+                try await document.save(to: sameFile, ofType: "public.zip-archive", for: .saveAsOperation)
+            }.result
+            expectUserCancelled(result)
+
+            #expect(fake.tests == 1)
+            #expect(fake.writes.isEmpty)
+            #expect(fake.opens == opens)
+            #expect(document.isDocumentEdited)
+            #expect(document.fileURL?.standardizedFileURL == url.standardizedFileURL)
+            #expect(document.fileType == "public.zip-archive")
+            #expect(document.savePanelOptions == nil)
+            #expect(document.model === model)
+            #expect(model.snapshotGeneration == generation)
+            #expect(model.saveOptions == saveOptions)
+            #expect(model.password == nil)
+            #expect(document.openedFiles.files == files)
+            #expect(document.openedFiles.baseline(of: copy) == baseline)
+            try await waitUntil {
+                window.attachedSheet?.contentViewController is NSHostingController<ArchiveTestResultSheet>
+            }
+            if let sheet = window.attachedSheet { window.endSheet(sheet) }
+        }
+    }
+
+    /// Always Test, a Save As onto the original's own file with a clean original: tested first, then written
+    /// with the panel's settings.
+    @Test func saveAsOverACleanOriginalWritesThePanelSettings() async throws {
+        let url = try makeArchiveFile()
+        let added = try makeFileToAdd()
+        defer {
+            try? FileManager.default.removeItem(at: url)
+            try? FileManager.default.removeItem(at: added)
+        }
+        let fake = FakeEngine(.succeed)
+        fake.test = .report(cleanReport())
+        try await withEngine(fake, testBeforeReplace: .alwaysTest) {
+            let (document, _, _) = try await editedDocumentWithWindow(url, added: added)
+            defer { document.close() }
+            let options = try passwordPanelOptions(document)
+            document.savePanelOptions = options
+            try await document.save(to: url, ofType: "public.zip-archive", for: .saveAsOperation)
+            #expect(fake.tests == 1)
+            #expect(fake.writes.count == 1)
+            #expect(fake.writes.last?.options == options.settings.options)
+            #expect(document.model?.hasChanges == false)
+        }
+    }
+
+    /// Always Test while another test's sheet is up: Save is off then (`state.isBusy`, nested-s3), so the save
+    /// writes nothing and starts no second test; the running test goes on.
+    @Test func saveDuringAnotherTestIsRefused() async throws {
+        let url = try makeArchiveFile()
+        let added = try makeFileToAdd()
+        defer {
+            try? FileManager.default.removeItem(at: url)
+            try? FileManager.default.removeItem(at: added)
+        }
+        let fake = FakeEngine(.succeed)
+        let gate = Gate()
+        defer { gate.open() }
+        fake.test = .gated(gate, damagedReport())
+        let beeps = BeepCounter()
+        defer { beeps.restore() }
+        try await withEngine(fake, testBeforeReplace: .alwaysTest) {
+            let (document, _, _) = try await editedDocumentWithWindow(url, added: added)
+            defer { document.close() }
+            let actions = try #require(document.actions)
+            #expect(actions.canTestArchive)
+            actions.testArchive()
+            let testing = try #require(actions.testTask)
+            try await waitUntil { gate.arrivals == 1 }
+            #expect(document.state.isBusy)
+            await #expect(throws: CocoaError.self) {
+                try await document.save(to: url, ofType: "public.zip-archive", for: .saveOperation)
+            }
+            #expect(beeps.count == 1)
+            #expect(fake.tests == 1)
+            #expect(fake.writes.isEmpty)
+            #expect(document.model?.hasChanges == true)
+            #expect(actions.testTask != nil)
+            gate.open()
+            await testing.value
+            #expect(actions.testTask == nil)
+        }
+    }
+
+    /// Ask, Cancel: no test, no save, and nothing remembered.
+    @Test func cancelledQuestionCancelsTheSave() async throws {
+        let url = try makeArchiveFile()
+        let added = try makeFileToAdd()
+        defer {
+            try? FileManager.default.removeItem(at: url)
+            try? FileManager.default.removeItem(at: added)
+        }
+        let fake = FakeEngine(.succeed)
+        fake.test = .report(cleanReport())
+        try await withEngine(fake, testBeforeReplace: .ask) {
+            ArchiveDocument.testBeforeReplaceAnswer = { _, reply in reply(nil) }
+            let (document, _, _) = try await editedDocumentWithWindow(url, added: added)
+            defer { document.close() }
+            let result = await Task {
+                try await document.save(to: url, ofType: "public.zip-archive", for: .saveOperation)
+            }.result
+            expectUserCancelled(result)
+            #expect(fake.tests == 0)
+            #expect(fake.writes.isEmpty)
+            #expect(document.isDocumentEdited)
+            #expect(TestBeforeReplaceSettings(defaults: ArchiveDocument.testBeforeReplaceDefaults).policy == .ask)
+        }
+    }
+
+    /// Cancel during the test: no save, nothing shown.
+    @Test func cancelledTestCancelsTheSave() async throws {
+        let url = try makeArchiveFile()
+        let added = try makeFileToAdd()
+        defer {
+            try? FileManager.default.removeItem(at: url)
+            try? FileManager.default.removeItem(at: added)
+        }
+        let fake = FakeEngine(.succeed)
+        let gate = Gate()
+        defer { gate.open() }
+        fake.test = .gated(gate, ArchiveTestReport(checkedCount: 7, failures: [], notChecked: [],
+                                                    coverage: .dataChecksums))
+        try await withEngine(fake, testBeforeReplace: .alwaysTest) {
+            let (document, window, _) = try await editedDocumentWithWindow(url, added: added)
+            defer { document.close() }
+            let saving = Task {
+                try await document.save(to: url, ofType: "public.zip-archive", for: .saveOperation)
+            }
+            try await waitUntil { gate.arrivals == 1 }
+            let progress = try #require(document.state.progress)
+            progress.cancel?()
+            gate.open()
+            expectUserCancelled(await saving.result)
+            #expect(fake.writes.isEmpty)
+            #expect(document.isDocumentEdited)
+            #expect(document.state.progress == nil)
+            // The progress sheet ends on its own; no result sheet follows it.
+            try await waitUntil { window.attachedSheet == nil }
+        }
+    }
+
+    /// A clean original: the save goes on and writes once.
+    @Test func cleanOriginalIsReplaced() async throws {
+        let url = try makeArchiveFile()
+        let added = try makeFileToAdd()
+        defer {
+            try? FileManager.default.removeItem(at: url)
+            try? FileManager.default.removeItem(at: added)
+        }
+        let fake = FakeEngine(.succeed)
+        fake.test = .report(ArchiveTestReport(checkedCount: 7, failures: [], notChecked: [],
+                                              coverage: .dataChecksums))
+        try await withEngine(fake, testBeforeReplace: .alwaysTest) {
+            let (document, _, _) = try await editedDocumentWithWindow(url, added: added)
+            defer { document.close() }
+            try await document.save(to: url, ofType: "public.zip-archive", for: .saveOperation)
+            #expect(fake.tests == 1)
+            #expect(fake.writes.count == 1)
+            #expect(document.model?.hasChanges == false)
+        }
+    }
+
+    /// Ask: "Save Without Testing" with "Don't ask again" saves untested and stores Never Test.
+    @Test func rememberedAnswerBecomesTheSetting() async throws {
+        let url = try makeArchiveFile()
+        let added = try makeFileToAdd()
+        defer {
+            try? FileManager.default.removeItem(at: url)
+            try? FileManager.default.removeItem(at: added)
+        }
+        let fake = FakeEngine(.succeed)
+        fake.test = .report(damagedReport())
+        try await withEngine(fake, testBeforeReplace: .ask) {
+            var asked: [String] = []
+            ArchiveDocument.testBeforeReplaceAnswer = { name, reply in
+                asked.append(name)
+                reply(ArchiveDocument.TestBeforeReplaceAnswer(test: false, remember: true))
+            }
+            let (document, _, _) = try await editedDocumentWithWindow(url, added: added)
+            defer { document.close() }
+            try await document.save(to: url, ofType: "public.zip-archive", for: .saveOperation)
+            #expect(asked == [url.lastPathComponent])
+            #expect(fake.tests == 0)
+            #expect(fake.writes.count == 1)
+            #expect(TestBeforeReplaceSettings(defaults: ArchiveDocument.testBeforeReplaceDefaults).policy == .neverTest)
+        }
+    }
+
     @Test func autosaveIsOff() {
         #expect(ArchiveDocument.autosavesInPlace == false)
         #expect(ArchiveDocument.preservesVersions == false)
@@ -2583,5 +3155,1013 @@ struct ArchiveDocumentTests {
 
         document.state.progress = nil
         #expect(window.undoManager === document.undoManager)
+    }
+
+    // MARK: - Opened copies watched across a save or a revert
+
+    /// What the watch of an opened copy handed on: whether each change went in.
+    @MainActor private final class Applies {
+        var results: [Bool] = []
+    }
+
+    /// "README.md" (or `path`) opened as a copy and watched as the window watches it (`ArchiveActions`), with a short
+    /// debounce: each change goes to the document (`ArchiveDocument.applyWatchedChange`), and so to its model of
+    /// the moment, or, for a read-only archive, is held for Save As.
+    private func watchedCopy(in document: ArchiveDocument,
+                             of path: String = "README.md") async throws -> (url: URL, applies: Applies) {
+        let copy = try await #require(document.model).copyForOpening(path)
+        let applies = Applies()
+        await document.openedFiles.watch(copy, debounce: .milliseconds(50)) { [weak document] file in
+            let applied = await document?.applyWatchedChange(file) ?? false
+            applies.results.append(applied)
+            return applied
+        }
+        #expect(document.openedFiles.isWatched(copy))
+        return (copy, applies)
+    }
+
+    /// While tests host the app, documents put their Open With copies in a folder of this run's own, in one
+    /// `Kernir-OpenWith-Tests` folder of the temporary folder, never in the real `Kernir-OpenWith` folder of the
+    /// per-user cache folder. A copy opened from a document lands there.
+    @Test func documentCopiesStayOutOfTheRealCacheFolder() async throws {
+        let parent = try #require(ArchiveDocument.openedFilesParent)
+        #expect(ArchiveDocument().openedFiles.parent == parent)
+        let temporary = FileManager.default.temporaryDirectory.standardizedFileURL.path
+        let tests = temporary + "/" + ArchiveDocument.openedFilesTestsFolderName
+        #expect(parent.deletingLastPathComponent().standardizedFileURL.path == tests)
+        // Named like a copy folder, for the sweep of earlier runs' folders.
+        #expect(parent.lastPathComponent.hasPrefix("Kernir-"))
+        #expect(UUID(uuidString: String(parent.lastPathComponent.dropFirst("Kernir-".count))) != nil)
+        // Made and locked up front, for the run's life: another run's sweep leaves it whole, whatever its age.
+        var info = stat()
+        #expect(lstat(parent.path, &info) == 0 && info.st_mode & S_IFMT == S_IFDIR)
+        #expect(OpenedFolderLock(parent) == nil)
+        let real = try #require(OpenedFiles.openWithFolder).standardizedFileURL.path
+        #expect(parent.standardizedFileURL.path != real)
+        #expect(!parent.standardizedFileURL.path.hasPrefix(real + "/"))
+
+        let url = try makeArchiveFile()
+        defer { try? FileManager.default.removeItem(at: url) }
+        try await withEngine(FakeEngine(.succeed)) {
+            let document = try ArchiveDocument(contentsOf: url, ofType: "public.zip-archive")
+            defer { document.close() }
+            let copy = try await #require(document.model).copyForOpening("README.md")
+            #expect(copy.deletingLastPathComponent().deletingLastPathComponent().standardizedFileURL.path
+                == parent.standardizedFileURL.path)
+            #expect(!copy.standardizedFileURL.path.hasPrefix(real + "/"))
+        }
+    }
+
+    /// Another app saves an opened copy while the archive is saved: the change waits for the save, then goes in
+    /// as an Update of the saved archive, instead of going with the pending edits the save wrote.
+    @Test func changeDuringASaveGoesInAfterIt() async throws {
+        try await PresentedErrors.expectingNone {
+            let url = try makeArchiveFile()
+            let added = try makeFileToAdd()
+            defer {
+                try? FileManager.default.removeItem(at: url)
+                try? FileManager.default.removeItem(at: added)
+            }
+            let fake = FakeEngine(.succeed)
+            try await withEngine(fake) {
+                let document = try ArchiveDocument(contentsOf: url, ofType: "public.zip-archive")
+                defer { document.close() }
+                let copy = try await watchedCopy(in: document).url
+                try #require(document.model).add([added], to: "")
+                let gate = Gate()
+                defer { gate.open() }
+                fake.gate = gate
+                let saving = Task {
+                    try await document.save(to: url, ofType: "public.zip-archive", for: .saveOperation)
+                }
+                // Written; the reopen waits at the gate.
+                try await waitUntil { gate.arrivals == 1 }
+                try Data("edited elsewhere".utf8).write(to: copy)
+                try await waitUntil { document.openedFiles.hasHeldChange(copy) }
+                #expect(document.model?.item(at: "README.md")?.isPendingAddition == false)
+                gate.open()
+                try await saving.value
+
+                // In before NSDocument heard the save was done: a closing save closes the document then, and
+                // deletes the copy.
+                #expect(document.model?.item(at: "README.md")?.isPendingAddition == true)
+                #expect(document.openedFiles.watchedUpdates == 1)
+                #expect(document.undoManager?.undoActionName == "Update “README.md”")
+                #expect(document.isDocumentEdited)
+                #expect(document.model?.changedOpenedFiles().isEmpty == true)
+            }
+        }
+    }
+
+    /// A change after a save goes into the saved archive as an Update of its own: the copy stands for the
+    /// saved item, also when the save wrote a rename of it.
+    @Test(arguments: [false, true])
+    func changeAfterASaveIsANewUpdate(renamed: Bool) async throws {
+        try await PresentedErrors.expectingNone {
+            let url = try makeArchiveFile()
+            let added = try makeFileToAdd()
+            defer {
+                try? FileManager.default.removeItem(at: url)
+                try? FileManager.default.removeItem(at: added)
+            }
+            let fake = FakeEngine(.succeed)
+            try await withEngine(fake) {
+                let document = try ArchiveDocument(contentsOf: url, ofType: "public.zip-archive")
+                defer { document.close() }
+                let copy = try await watchedCopy(in: document).url
+                let model = try #require(document.model)
+                let name = renamed ? "READ.md" : "README.md"
+                if renamed {
+                    #expect(model.rename("README.md", to: name) == .success(name))
+                    fake.entries = SampleArchive().entries.map { entry in
+                        guard entry.path == "README.md" else { return entry }
+                        return ArchiveEntry(path: name, isDirectory: false, size: entry.size,
+                                            compressedSize: entry.compressedSize,
+                                            modificationDate: entry.modificationDate)
+                    }
+                } else {
+                    model.add([added], to: "")
+                }
+                try await document.save(to: url, ofType: "public.zip-archive", for: .saveOperation)
+                #expect(document.model?.hasChanges == false)
+                #expect(document.openedFiles.files.map(\.path) == [name])
+
+                try Data("edited elsewhere".utf8).write(to: copy)
+                try await waitUntil { document.model?.item(at: name)?.isPendingAddition == true }
+                #expect(document.undoManager?.undoActionName == "Update “\(name)”")
+                #expect(document.isDocumentEdited)
+                #expect(document.model?.changedOpenedFiles().isEmpty == true)
+            }
+        }
+    }
+
+    /// Revert to Saved discards an Update as it does any edit: the close review asks about the copy again.
+    @Test func revertTakesBackAnUpdateForTheCloseReview() async throws {
+        try await PresentedErrors.expectingNone {
+            let url = try makeArchiveFile()
+            defer { try? FileManager.default.removeItem(at: url) }
+            let fake = FakeEngine(.succeed)
+            try await withEngine(fake) {
+                let document = try ArchiveDocument(contentsOf: url, ofType: "public.zip-archive")
+                defer { document.close() }
+                let copy = try await watchedCopy(in: document).url
+                try Data("edited elsewhere".utf8).write(to: copy)
+                try await waitUntil { document.model?.item(at: "README.md")?.isPendingAddition == true }
+                #expect(document.model?.changedOpenedFiles().isEmpty == true)
+                try await waitUntil { document.openedFiles.isWatchIdle(copy) }
+
+                try document.revert(toContentsOf: url, ofType: "public.zip-archive")
+
+                #expect(document.model?.item(at: "README.md")?.isPendingAddition == false)
+                #expect(document.model?.changedOpenedFiles().map(\.url) == [copy])
+                // The watch looks at the copy at once: the bytes it holds are its baseline, unseen.
+                await document.openedFiles.lookAgain(at: copy)
+                #expect(document.openedFiles.baseline(of: copy)?.digest
+                        == Data(SHA256.hash(data: Data("edited elsewhere".utf8))))
+                #expect(document.model?.changedOpenedFiles().map(\.url) == [copy])
+
+                // A touch puts the reverted bytes back in no more: no step, and the close review still asks.
+                try FileManager.default.setAttributes([.modificationDate: Date(timeIntervalSinceNow: 5)],
+                                                      ofItemAtPath: copy.path)
+                await document.openedFiles.lookAgain(at: copy)
+                try await waitUntil { document.openedFiles.isWatchIdle(copy) }
+                #expect(document.model?.item(at: "README.md")?.isPendingAddition == false)
+                #expect(document.undoManager?.canUndo == false)
+                #expect(!document.isDocumentEdited)
+                #expect(document.model?.changedOpenedFiles().map(\.url) == [copy])
+
+                // New bytes are an Update again.
+                try Data("edited again".utf8).write(to: copy)
+                try await waitUntil { document.model?.item(at: "README.md")?.isPendingAddition == true }
+                #expect(document.undoManager?.undoActionName == "Update “README.md”")
+                #expect(document.model?.changedOpenedFiles().isEmpty == true)
+            }
+        }
+    }
+
+    /// Update at the close review after Revert to Saved puts the bytes the Revert took back in again: the
+    /// watch's baseline holds them, but the model reading the archive as saved doesn't have them. Both before
+    /// the watch looked at the copy after the Revert and after.
+    @Test(arguments: [false, true])
+    func updateAfterARevertPutsTheBytesBackIn(lookedFirst: Bool) async throws {
+        try await PresentedErrors.expectingNone {
+            let url = try makeArchiveFile()
+            defer { try? FileManager.default.removeItem(at: url) }
+            let fake = FakeEngine(.succeed)
+            try await withEngine(fake) {
+                let document = try ArchiveDocument(contentsOf: url, ofType: "public.zip-archive")
+                defer { document.close() }
+                let copy = try await watchedCopy(in: document).url
+                try Data("edited elsewhere".utf8).write(to: copy)
+                try await waitUntil { document.model?.item(at: "README.md")?.isPendingAddition == true }
+                try await waitUntil { document.openedFiles.isWatchIdle(copy) }
+
+                try document.revert(toContentsOf: url, ofType: "public.zip-archive")
+                if lookedFirst {
+                    await document.openedFiles.lookAgain(at: copy)
+                    #expect(document.openedFiles.baseline(of: copy)?.digest
+                            == Data(SHA256.hash(data: Data("edited elsewhere".utf8))))
+                }
+                #expect(document.openedFiles.isBaselineInModel(copy) == false)
+                let model = try #require(document.model)
+                let reported = model.changedOpenedFiles()
+                #expect(reported.map(\.url) == [copy])
+
+                let undoManager = try #require(document.undoManager)
+                // Never leave the event group open past the test, whatever fails before it is closed.
+                defer { while undoManager.groupingLevel > 0 { undoManager.endUndoGrouping() } }
+                let updated = await model.update(from: try #require(reported.first))
+                #expect(updated)
+                #expect(model.item(at: "README.md")?.isPendingAddition == true)
+                #expect(undoManager.undoActionName == "Update")
+                // The close review's Update is a plain edit, in the run-loop pass's automatic group: NSDocument
+                // counts it once that group closes, at the end of the pass, which a test's await doesn't reach.
+                // Closed here as the pass would close it.
+                while undoManager.groupingLevel > 0 { undoManager.endUndoGrouping() }
+                #expect(document.isDocumentEdited)
+                #expect(model.changedOpenedFiles().isEmpty)
+                #expect(document.openedFiles.isBaselineInModel(copy))
+                try await waitUntil { document.openedFiles.isWatchIdle(copy) }
+                #expect(model.item(at: "README.md")?.isPendingAddition == true)
+                #expect(model.changedOpenedFiles().isEmpty)
+            }
+        }
+    }
+
+    /// Revert to Saved while an Update's snapshot is made: nothing goes into the replaced model, nor onto the
+    /// window's undo stack, and the close review asks about the copy.
+    @Test func revertDuringAnUpdateLeavesTheCopyToTheCloseReview() async throws {
+        try await PresentedErrors.expectingNone {
+            let url = try makeArchiveFile()
+            defer { try? FileManager.default.removeItem(at: url) }
+            let fake = FakeEngine(.succeed)
+            try await withEngine(fake) {
+                let document = try ArchiveDocument(contentsOf: url, ofType: "public.zip-archive")
+                defer { document.close() }
+                let (copy, applies) = try await watchedCopy(in: document)
+                let blocker = CopyBlocker()
+                defer { blocker.release() }
+                document.openedFiles.copyItem = { try blocker.copy($0, to: $1) }
+                let replaced = try #require(document.model)
+                try Data("edited elsewhere".utf8).write(to: copy)
+                try await waitUntil { blocker.hasEntered }
+
+                try document.revert(toContentsOf: url, ofType: "public.zip-archive")
+                #expect(document.model !== replaced)
+                blocker.release()
+                try await waitUntil { !applies.results.isEmpty }
+                try await waitUntil { document.openedFiles.isWatchIdle(copy) }
+                #expect(applies.results == [false])
+                #expect(!document.isDocumentEdited)
+
+                #expect(replaced.item(at: "README.md")?.isPendingAddition == false)
+                #expect(document.model?.item(at: "README.md")?.isPendingAddition == false)
+                #expect(document.undoManager?.canUndo == false)
+                #expect(!document.isDocumentEdited)
+                #expect(document.model?.changedOpenedFiles().map(\.url) == [copy])
+            }
+        }
+    }
+
+    /// A save writes an Update but its file can't be reread: the file holds the Update all the same, so a
+    /// Revert after it takes nothing back, and the close review has nothing to ask about.
+    @Test func failedReopenKeepsAnUpdateAsSaved() async throws {
+        try await PresentedErrors.collecting { presented in
+            let url = try makeArchiveFile()
+            defer { try? FileManager.default.removeItem(at: url) }
+            let fake = FakeEngine(.succeed)
+            try await withEngine(fake) {
+                let document = try ArchiveDocument(contentsOf: url, ofType: "public.zip-archive")
+                defer { document.close() }
+                let copy = try await watchedCopy(in: document).url
+                try Data("edited elsewhere".utf8).write(to: copy)
+                try await waitUntil { document.model?.item(at: "README.md")?.isPendingAddition == true }
+                try await waitUntil { document.openedFiles.isWatchIdle(copy) }
+                fake.behavior = .fail(.corrupted("unreadable"))
+
+                try await document.save(to: url, ofType: "public.zip-archive", for: .saveOperation)
+                #expect(document.model == nil)
+                #expect(presented.errors.first is ReopenAfterSaveError)
+
+                fake.behavior = .succeed
+                try document.revert(toContentsOf: url, ofType: "public.zip-archive")
+                #expect(document.model != nil)
+                #expect(document.model?.changedOpenedFiles().isEmpty == true)
+                #expect(!document.hasChangedOpenedFiles)
+            }
+        }
+    }
+
+    // MARK: - A read-only archive's watched changes
+
+    /// The read-only archive questions a document showed, and the Save As runs their answers started.
+    @MainActor private final class ReadOnlyQuestions {
+        var titles: [String] = []
+        var saveAsRuns = 0
+    }
+
+    /// A RAR document (read-only) whose read-only archive question is answered with `answer`, and noted in
+    /// `questions`, with no sheet or panel.
+    private func readOnlyDocument(at url: URL, answering answer: ArchiveDocument.ReadOnlyChangeAnswer,
+                                  _ questions: ReadOnlyQuestions) throws -> ArchiveDocument {
+        let document = try ArchiveDocument(contentsOf: url, ofType: "com.rarlab.rar-archive")
+        document.readOnlyChangePresenter = { title, reply in
+            questions.titles.append(title)
+            reply(answer)
+        }
+        document.readOnlyChangeSaveAs = { questions.saveAsRuns += 1 }
+        return document
+    }
+
+    /// The bytes of the held update's snapshot of `copy`, nil when none is held.
+    private func heldBytes(of copy: URL, in document: ArchiveDocument) -> String? {
+        guard let held = document.model?.heldUpdates.first(where: { $0.copy == copy }),
+              let data = try? Data(contentsOf: held.snapshot) else { return nil }
+        return String(decoding: data, as: UTF8.self)
+    }
+
+    /// The folders `write` puts `snapshot` in, one per addition of it: a held change is written exactly once.
+    private func heldFolders(of snapshot: URL, in write: FakeEngine.WriteCall) -> [String] {
+        write.changes.additions.filter { $0.sourceURL == snapshot }.map(\.destinationDirectory)
+    }
+
+    /// The first change of a copy opened from a read-only archive asks once, and waits as a held update: no
+    /// edit, no undo step, nothing a plain Save would try to write.
+    @Test func readOnlyChangeAsksOnce() async throws {
+        try await PresentedErrors.expectingNone {
+            let url = try makeArchiveFile()
+            defer { try? FileManager.default.removeItem(at: url) }
+            try await withEngine(FakeEngine(.readOnly(.rar))) {
+                let questions = ReadOnlyQuestions()
+                let document = try readOnlyDocument(at: url, answering: .ignore, questions)
+                defer { document.close() }
+                #expect(document.model?.isEditable == false)
+                let (copy, applies) = try await watchedCopy(in: document)
+                try Data("edited elsewhere".utf8).write(to: copy)
+                try await waitUntil { questions.titles.count == 1 }
+                try await waitUntil { document.openedFiles.isWatchIdle(copy) }
+
+                #expect(questions.titles.first?.contains(url.lastPathComponent) == true)
+                #expect(document.hasAskedAboutReadOnlyChange)
+                #expect(heldBytes(of: copy, in: document) == "edited elsewhere")
+                #expect(applies.results == [false])
+                #expect(document.model?.hasChanges == false)
+                #expect(document.undoManager?.canUndo == false)
+                #expect(!document.isDocumentEdited)
+                #expect(document.openedFiles.watchedUpdates == 0)
+                #expect(questions.saveAsRuns == 0)
+            }
+        }
+    }
+
+    /// A later change of a copy of a read-only archive replaces the held bytes without asking again.
+    @Test func secondReadOnlyChangeDoesNotAskAgain() async throws {
+        try await PresentedErrors.expectingNone {
+            let url = try makeArchiveFile()
+            defer { try? FileManager.default.removeItem(at: url) }
+            try await withEngine(FakeEngine(.readOnly(.rar))) {
+                let questions = ReadOnlyQuestions()
+                let document = try readOnlyDocument(at: url, answering: .ignore, questions)
+                defer { document.close() }
+                let copy = try await watchedCopy(in: document).url
+                try Data("first edit".utf8).write(to: copy)
+                try await waitUntil { heldBytes(of: copy, in: document) == "first edit" }
+                try await waitUntil { document.openedFiles.isWatchIdle(copy) }
+
+                try Data("second edit, longer".utf8).write(to: copy)
+                try await waitUntil { heldBytes(of: copy, in: document) == "second edit, longer" }
+                try await waitUntil { document.openedFiles.isWatchIdle(copy) }
+                #expect(questions.titles.count == 1)
+                #expect(document.model?.heldUpdates.count == 1)
+                #expect(document.undoManager?.canUndo == false)
+            }
+        }
+    }
+
+    /// Save As… in the question starts Save As, and a Save As to ZIP writes the held bytes at the item's place;
+    /// the copy then stands for the saved item, with nothing left to ask about.
+    @Test func saveAsToZipWritesThePendingUpdate() async throws {
+        try await PresentedErrors.expectingNone {
+            let url = try makeArchiveFile()
+            let destination = FileManager.default.temporaryDirectory
+                .appendingPathComponent("ArchiveDocumentTests-\(UUID().uuidString).zip")
+            defer {
+                try? FileManager.default.removeItem(at: url)
+                try? FileManager.default.removeItem(at: destination)
+            }
+            let fake = FakeEngine(.readOnly(.rar))
+            try await withEngine(fake) {
+                let questions = ReadOnlyQuestions()
+                let document = try readOnlyDocument(at: url, answering: .saveAs, questions)
+                defer { document.close() }
+                let copy = try await watchedCopy(in: document).url
+                try Data("edited elsewhere".utf8).write(to: copy)
+                try await waitUntil { questions.saveAsRuns == 1 }
+                try await waitUntil { document.openedFiles.isWatchIdle(copy) }
+                let snapshot = try #require(document.model?.heldUpdates.first?.snapshot)
+                #expect(heldBytes(of: copy, in: document) == "edited elsewhere")
+
+                try await document.save(to: destination, ofType: "public.zip-archive", for: .saveAsOperation)
+                let write = try #require(fake.writes.last)
+                #expect(write.format == .zip)
+                #expect(heldFolders(of: snapshot, in: write) == [""])
+                #expect(write.changes.additions.count == 1)
+                #expect(snapshot.lastPathComponent == "README.md")
+                #expect(document.model?.isEditable == true)
+                #expect(document.model?.heldUpdates.isEmpty == true)
+                #expect(!FileManager.default.fileExists(atPath: snapshot.path))
+                #expect(document.model?.changedOpenedFiles().isEmpty == true)
+                #expect(!document.hasChangedOpenedFiles)
+            }
+        }
+    }
+
+    /// Ignore leaves the change held: ⌘S can't write it into the read-only original (and doesn't loop), and the
+    /// close review still offers the copy.
+    @Test func ignoreKeepsTheChangeForTheCloseReview() async throws {
+        let url = try makeArchiveFile()
+        defer { try? FileManager.default.removeItem(at: url) }
+        let fake = FakeEngine(.readOnly(.rar))
+        try await withEngine(fake) {
+            let questions = ReadOnlyQuestions()
+            let document = try readOnlyDocument(at: url, answering: .ignore, questions)
+            defer { document.close() }
+            let copy = try await watchedCopy(in: document).url
+            try Data("edited elsewhere".utf8).write(to: copy)
+            try await waitUntil { questions.titles.count == 1 }
+            try await waitUntil { document.openedFiles.isWatchIdle(copy) }
+            #expect(questions.saveAsRuns == 0)
+            #expect(document.hasChangedOpenedFiles)
+            #expect(document.model?.changedOpenedFiles().map(\.url) == [copy])
+
+            await #expect(throws: (any Error).self) {
+                try await document.save(to: url, ofType: "com.rarlab.rar-archive", for: .saveOperation)
+            }
+            #expect(fake.writes.isEmpty)
+            #expect(heldBytes(of: copy, in: document) == "edited elsewhere")
+            #expect(document.hasChangedOpenedFiles)
+            #expect(document.state.progress == nil)
+            #expect(questions.titles.count == 1)
+        }
+    }
+
+    /// A writable archive still takes a watched change as a live Update, without the read-only question.
+    @Test func writableArchiveStillGetsALiveUpdate() async throws {
+        try await PresentedErrors.expectingNone {
+            let url = try makeArchiveFile()
+            defer { try? FileManager.default.removeItem(at: url) }
+            try await withEngine(FakeEngine(.succeed)) {
+                let questions = ReadOnlyQuestions()
+                let document = try ArchiveDocument(contentsOf: url, ofType: "public.zip-archive")
+                document.readOnlyChangePresenter = { title, _ in questions.titles.append(title) }
+                defer { document.close() }
+                let (copy, applies) = try await watchedCopy(in: document)
+                try Data("edited elsewhere".utf8).write(to: copy)
+                try await waitUntil { applies.results == [true] }
+                #expect(document.model?.item(at: "README.md")?.isPendingAddition == true)
+                #expect(document.undoManager?.undoActionName == "Update “README.md”")
+                #expect(document.model?.heldUpdates.isEmpty == true)
+                #expect(questions.titles.isEmpty)
+                #expect(!document.hasAskedAboutReadOnlyChange)
+            }
+        }
+    }
+
+    /// View > Text Encoding renames the folder of a held change's item: Save As writes the change, once, into the
+    /// folder's new name, never as a second item under the old one.
+    @Test func heldChangeFollowsARenameByTextEncoding() async throws {
+        try await PresentedErrors.expectingNone {
+            let url = try makeArchiveFile()
+            let destination = FileManager.default.temporaryDirectory
+                .appendingPathComponent("ArchiveDocumentTests-\(UUID().uuidString).zip")
+            let (defaults, suiteName) = makeTestDefaults("ArchiveDocumentTests")
+            defer {
+                try? FileManager.default.removeItem(at: url)
+                try? FileManager.default.removeItem(at: destination)
+                removeTestDefaults(defaults, suite: suiteName)
+            }
+            let fake = FakeEngine(.readOnly(.rar))
+            try await withEngine(fake) {
+                let document = try readOnlyDocument(at: url, answering: .ignore, ReadOnlyQuestions())
+                defer { document.close() }
+                let model = try #require(document.model)
+                model.nameEncodingStore = ArchiveNameEncodingStore(defaults: defaults)
+                let copy = try await watchedCopy(in: document, of: "src/main.swift").url
+                try Data("edited elsewhere".utf8).write(to: copy)
+                try await waitUntil { heldBytes(of: copy, in: document) == "edited elsewhere" }
+                try await waitUntil { document.openedFiles.isWatchIdle(copy) }
+                let snapshot = try #require(model.heldUpdates.first?.snapshot)
+
+                // The same entries, in the same order, with "src" listed as "sources".
+                let renamed = try #require(model.reader?.entries).map { entry in
+                    let path = entry.path == "src" ? "sources"
+                        : entry.path.hasPrefix("src/") ? "sources/" + entry.path.dropFirst(4) : entry.path
+                    return ArchiveEntry(path: path, isDirectory: entry.isDirectory, size: entry.size,
+                                        compressedSize: entry.compressedSize, modificationDate: entry.modificationDate)
+                }
+                try await model.reopen(nameEncoding: .specific(.isoLatin1)) { url, _, _ in
+                    FakeReader(entries: renamed, format: .rar, url: url)
+                }
+                #expect(model.item(at: "sources/main.swift") != nil)
+                #expect(model.heldUpdates.map(\.snapshot) == [snapshot])
+
+                // The saved copy lists the new names too.
+                fake.entries = renamed
+                try await document.save(to: destination, ofType: "public.zip-archive", for: .saveAsOperation)
+                let write = try #require(fake.writes.last)
+                #expect(heldFolders(of: snapshot, in: write) == ["sources"])
+                #expect(write.changes.additions.count == 1)
+                #expect(!FileManager.default.fileExists(atPath: snapshot.path))
+                #expect(!document.hasChangedOpenedFiles)
+            }
+        }
+    }
+
+    /// View > Text Encoding renames a held change's item itself: Save As writes the change under the item's new
+    /// name, so it replaces the item, never under the old name as a second item beside it.
+    @Test func heldChangeFollowsARenameOfItsItemByTextEncoding() async throws {
+        try await PresentedErrors.expectingNone {
+            let url = try makeArchiveFile()
+            let destination = FileManager.default.temporaryDirectory
+                .appendingPathComponent("ArchiveDocumentTests-\(UUID().uuidString).zip")
+            let (defaults, suiteName) = makeTestDefaults("ArchiveDocumentTests")
+            defer {
+                try? FileManager.default.removeItem(at: url)
+                try? FileManager.default.removeItem(at: destination)
+                removeTestDefaults(defaults, suite: suiteName)
+            }
+            let fake = FakeEngine(.readOnly(.rar))
+            try await withEngine(fake) {
+                let document = try readOnlyDocument(at: url, answering: .ignore, ReadOnlyQuestions())
+                defer { document.close() }
+                let model = try #require(document.model)
+                model.nameEncodingStore = ArchiveNameEncodingStore(defaults: defaults)
+                let copy = try await watchedCopy(in: document, of: "src/main.swift").url
+                try Data("edited elsewhere".utf8).write(to: copy)
+                try await waitUntil { heldBytes(of: copy, in: document) == "edited elsewhere" }
+                try await waitUntil { document.openedFiles.isWatchIdle(copy) }
+                let snapshot = try #require(model.heldUpdates.first?.snapshot)
+
+                // The same entries, in the same order, with "src/main.swift" listed as "src/haupt.swift".
+                let renamed = try #require(model.reader?.entries).map { entry in
+                    ArchiveEntry(path: entry.path == "src/main.swift" ? "src/haupt.swift" : entry.path,
+                                 isDirectory: entry.isDirectory, size: entry.size,
+                                 compressedSize: entry.compressedSize, modificationDate: entry.modificationDate)
+                }
+                try await model.reopen(nameEncoding: .specific(.isoLatin1)) { url, _, _ in
+                    FakeReader(entries: renamed, format: .rar, url: url)
+                }
+                #expect(model.item(at: "src/haupt.swift") != nil)
+                #expect(document.openedFiles.files.map(\.path) == ["src/haupt.swift"])
+                #expect(heldBytes(of: copy, in: document) == "edited elsewhere")
+
+                fake.entries = renamed
+                try await document.save(to: destination, ofType: "public.zip-archive", for: .saveAsOperation)
+                let write = try #require(fake.writes.last)
+                // One addition, the edited bytes, at the item's new name and folder: it replaces the item.
+                #expect(write.changes.additions.count == 1)
+                let addition = try #require(write.changes.additions.first)
+                #expect(addition.sourceURL == snapshot)
+                #expect(addition.destinationDirectory == "src")
+                #expect((addition.archiveName ?? addition.sourceURL.lastPathComponent) == "haupt.swift")
+                #expect(!FileManager.default.fileExists(atPath: snapshot.path))
+                #expect(!document.hasChangedOpenedFiles)
+            }
+        }
+    }
+
+    /// The copy saved again with the bytes already held (a touch, an autosave of nothing new): the held change
+    /// takes the copy's new date as seen, so after Save As writes it the close review has nothing to ask.
+    @Test func heldChangeSavedAgainTakesTheNewDateAsSeen() async throws {
+        try await PresentedErrors.expectingNone {
+            let url = try makeArchiveFile()
+            let destination = FileManager.default.temporaryDirectory
+                .appendingPathComponent("ArchiveDocumentTests-\(UUID().uuidString).zip")
+            defer {
+                try? FileManager.default.removeItem(at: url)
+                try? FileManager.default.removeItem(at: destination)
+            }
+            let fake = FakeEngine(.readOnly(.rar))
+            try await withEngine(fake) {
+                let document = try readOnlyDocument(at: url, answering: .ignore, ReadOnlyQuestions())
+                defer { document.close() }
+                let (copy, applies) = try await watchedCopy(in: document)
+                try Data("edited elsewhere".utf8).write(to: copy)
+                try await waitUntil { heldBytes(of: copy, in: document) == "edited elsewhere" }
+                try await waitUntil { document.openedFiles.isWatchIdle(copy) }
+                let snapshot = try #require(document.model?.heldUpdates.first?.snapshot)
+                let looks = applies.results.count
+
+                try Data("edited elsewhere".utf8).write(to: copy)
+                let modified = try #require(
+                    try FileManager.default.attributesOfItem(atPath: copy.path)[.modificationDate] as? Date)
+                try await waitUntil { applies.results.count > looks }
+                try await waitUntil { document.openedFiles.isWatchIdle(copy) }
+                let held = try #require(document.model?.heldUpdates.first)
+                #expect(held.snapshot == snapshot)
+                #expect(held.seen.modified == modified)
+
+                try await document.save(to: destination, ofType: "public.zip-archive", for: .saveAsOperation)
+                #expect(fake.writes.last?.changes.additions.count == 1)
+                #expect(document.model?.heldUpdates.isEmpty == true)
+                #expect(document.model?.changedOpenedFiles().isEmpty == true)
+                #expect(!document.hasChangedOpenedFiles)
+            }
+        }
+    }
+
+    /// A copy whose change is held for Save As, discarded: the opened files no longer count it as held, and the
+    /// held updates noting their copies again (any change of them) don't bring it back.
+    @Test func discardedCopyIsNoLongerHeldForSaveAs() async throws {
+        try await PresentedErrors.expectingNone {
+            let url = try makeArchiveFile()
+            defer { try? FileManager.default.removeItem(at: url) }
+            try await withEngine(FakeEngine(.readOnly(.rar))) {
+                let document = try readOnlyDocument(at: url, answering: .ignore, ReadOnlyQuestions())
+                defer { document.close() }
+                let copy = try await watchedCopy(in: document).url
+                try Data("edited elsewhere".utf8).write(to: copy)
+                try await waitUntil { heldBytes(of: copy, in: document) == "edited elsewhere" }
+                try await waitUntil { document.openedFiles.isWatchIdle(copy) }
+                #expect(document.openedFiles.isHeldForSaveAs(copy))
+
+                document.openedFiles.discard(copy)
+                #expect(!document.openedFiles.isHeldForSaveAs(copy))
+                document.openedFiles.noteHeldForSaveAs(copy, digest: nil)
+                #expect(!document.openedFiles.isHeldForSaveAs(copy))
+            }
+        }
+    }
+
+    /// Closing the opened files lets go of the copies held for Save As.
+    @Test func closedOpenedFilesHoldNothingForSaveAs() async throws {
+        try await PresentedErrors.expectingNone {
+            let url = try makeArchiveFile()
+            defer { try? FileManager.default.removeItem(at: url) }
+            try await withEngine(FakeEngine(.readOnly(.rar))) {
+                let document = try readOnlyDocument(at: url, answering: .ignore, ReadOnlyQuestions())
+                defer { document.close() }
+                let copy = try await watchedCopy(in: document).url
+                try Data("edited elsewhere".utf8).write(to: copy)
+                try await waitUntil { heldBytes(of: copy, in: document) == "edited elsewhere" }
+                try await waitUntil { document.openedFiles.isWatchIdle(copy) }
+                #expect(document.openedFiles.isHeldForSaveAs(copy))
+
+                document.openedFiles.close()
+                #expect(!document.openedFiles.isHeldForSaveAs(copy))
+            }
+        }
+    }
+
+    /// The same item opened twice, both copies changed: the later change is the one held, the earlier one's
+    /// snapshot goes and its bytes count as seen, and Save As writes one addition for the item, with the later
+    /// bytes, leaving the close review nothing to ask about either copy.
+    @Test func twoCopiesOfOneItemHoldTheLatestChangeOnly() async throws {
+        try await PresentedErrors.expectingNone {
+            let url = try makeArchiveFile()
+            let destination = FileManager.default.temporaryDirectory
+                .appendingPathComponent("ArchiveDocumentTests-\(UUID().uuidString).zip")
+            defer {
+                try? FileManager.default.removeItem(at: url)
+                try? FileManager.default.removeItem(at: destination)
+            }
+            let fake = FakeEngine(.readOnly(.rar))
+            try await withEngine(fake) {
+                let questions = ReadOnlyQuestions()
+                let document = try readOnlyDocument(at: url, answering: .ignore, questions)
+                defer { document.close() }
+                let first = try await watchedCopy(in: document).url
+                let second = try await watchedCopy(in: document).url
+                #expect(first != second)
+
+                try Data("first copy's edit".utf8).write(to: first)
+                try await waitUntil { heldBytes(of: first, in: document) == "first copy's edit" }
+                try await waitUntil { document.openedFiles.isWatchIdle(first) }
+                let earlier = try #require(document.model?.heldUpdates.first?.snapshot)
+
+                try Data("second copy's edit, later".utf8).write(to: second)
+                try await waitUntil { heldBytes(of: second, in: document) == "second copy's edit, later" }
+                try await waitUntil { document.openedFiles.isWatchIdle(second) }
+                #expect(document.model?.heldUpdates.count == 1)
+                #expect(heldBytes(of: first, in: document) == nil)
+                #expect(!FileManager.default.fileExists(atPath: earlier.path))
+                #expect(questions.titles.count == 1)
+                // The first copy's superseded bytes count as seen: only the later change is left to ask about.
+                #expect(document.model?.changedOpenedFiles().map(\.url) == [second])
+                let later = try #require(document.model?.heldUpdates.first?.snapshot)
+
+                try await document.save(to: destination, ofType: "public.zip-archive", for: .saveAsOperation)
+                let write = try #require(fake.writes.last)
+                #expect(heldFolders(of: later, in: write) == [""])
+                #expect(write.changes.additions.count == 1)
+                #expect(!FileManager.default.fileExists(atPath: later.path))
+                #expect(document.model?.heldUpdates.isEmpty == true)
+                // Nothing left for the close review: no Update of the first copy over the later edit.
+                #expect(document.model?.changedOpenedFiles().isEmpty == true)
+                #expect(!document.hasChangedOpenedFiles)
+            }
+        }
+    }
+
+    /// A held change undone (the copy saved again with the bytes it was made with): nothing is held any more, its
+    /// snapshot goes, a Save As writes no addition for it, and the close review has nothing to ask.
+    @Test func undoingAHeldChangeDropsIt() async throws {
+        try await PresentedErrors.expectingNone {
+            let url = try makeArchiveFile()
+            let destination = FileManager.default.temporaryDirectory
+                .appendingPathComponent("ArchiveDocumentTests-\(UUID().uuidString).zip")
+            defer {
+                try? FileManager.default.removeItem(at: url)
+                try? FileManager.default.removeItem(at: destination)
+            }
+            let fake = FakeEngine(.readOnly(.rar))
+            try await withEngine(fake) {
+                let questions = ReadOnlyQuestions()
+                let document = try readOnlyDocument(at: url, answering: .ignore, questions)
+                defer { document.close() }
+                let copy = try await watchedCopy(in: document).url
+                let original = try Data(contentsOf: copy)
+                try Data("edited elsewhere".utf8).write(to: copy)
+                try await waitUntil { heldBytes(of: copy, in: document) == "edited elsewhere" }
+                try await waitUntil { document.openedFiles.isWatchIdle(copy) }
+                let snapshot = try #require(document.model?.heldUpdates.first?.snapshot)
+                #expect(document.openedFiles.isHeldForSaveAs(copy))
+
+                try original.write(to: copy)
+                try await waitUntil { document.model?.heldUpdates.isEmpty == true }
+                try await waitUntil { document.openedFiles.isWatchIdle(copy) }
+                #expect(!FileManager.default.fileExists(atPath: snapshot.path))
+                #expect(!document.openedFiles.isHeldForSaveAs(copy))
+                #expect(document.model?.changedOpenedFiles().isEmpty == true)
+                #expect(!document.hasChangedOpenedFiles)
+
+                try await document.save(to: destination, ofType: "public.zip-archive", for: .saveAsOperation)
+                let write = try #require(fake.writes.last)
+                #expect(write.format == .zip)
+                #expect(write.changes.additions.isEmpty)
+            }
+        }
+    }
+
+    /// The tracked copy at `url` in `document`.
+    private func trackedCopy(_ url: URL, in document: ArchiveDocument) throws -> ArchiveModel.OpenedFile {
+        try #require(document.openedFiles.files.first(where: { $0.url == url }))
+    }
+
+    /// Writes `text` to `url`, dated `modified`.
+    private func writeDated(_ text: String, to url: URL, modified: Date) throws {
+        try Data(text.utf8).write(to: url)
+        try FileManager.default.setAttributes([.modificationDate: modified], ofItemAtPath: url.path)
+    }
+
+    /// The same item opened twice: a change whose snapshot is made last, but dated before the one held for the
+    /// other copy, loses to it. Its snapshot goes and its copy, unseen, is left to the close review.
+    @Test func anEarlierDatedChangeOfAnotherCopyDoesNotReplaceTheHeldOne() async throws {
+        let url = try makeArchiveFile()
+        defer { try? FileManager.default.removeItem(at: url) }
+        try await withEngine(FakeEngine(.readOnly(.rar))) {
+            let document = try readOnlyDocument(at: url, answering: .ignore, ReadOnlyQuestions())
+            defer { document.close() }
+            let model = try #require(document.model)
+            let first = try await model.copyForOpening("README.md")
+            let second = try await model.copyForOpening("README.md")
+            try writeDated("earlier edit", to: first, modified: Date(timeIntervalSinceNow: -3600))
+            try writeDated("later edit", to: second, modified: Date())
+
+            let secondFile = try trackedCopy(second, in: document)
+            let firstFile = try trackedCopy(first, in: document)
+            #expect(await model.holdWatchedChange(secondFile) == .held)
+            let later = try #require(model.heldUpdates.first?.snapshot)
+            #expect(await model.holdWatchedChange(firstFile) == .notHeld)
+
+            #expect(model.heldUpdates.map(\.snapshot) == [later])
+            #expect(heldBytes(of: second, in: document) == "later edit")
+            #expect(model.changedOpenedFiles().map(\.url).contains(first))
+            #expect(model.changedOpenedFiles().map(\.url).contains(second))
+        }
+    }
+
+    /// The held change of one copy replaced by a later one of another copy of the item: the first copy's
+    /// superseded bytes count as seen, but never with an earlier date than it was seen with since.
+    @Test func aReplacedHeldChangeNeverMovesItsCopyBackInTime() async throws {
+        let url = try makeArchiveFile()
+        defer { try? FileManager.default.removeItem(at: url) }
+        try await withEngine(FakeEngine(.readOnly(.rar))) {
+            let document = try readOnlyDocument(at: url, answering: .ignore, ReadOnlyQuestions())
+            defer { document.close() }
+            let model = try #require(document.model)
+            let first = try await model.copyForOpening("README.md")
+            let second = try await model.copyForOpening("README.md")
+            try writeDated("first edit", to: first, modified: Date(timeIntervalSinceNow: -3600))
+            let firstFile = try trackedCopy(first, in: document)
+            #expect(await model.holdWatchedChange(firstFile) == .held)
+            // Seen since with a later date than the held change's.
+            var seen = try trackedCopy(first, in: document)
+            let seenDate = Date(timeIntervalSinceNow: -1800)
+            seen.modified = seenDate
+            model.markSeen(seen)
+
+            try writeDated("second edit", to: second, modified: Date())
+            let secondFile = try trackedCopy(second, in: document)
+            #expect(await model.holdWatchedChange(secondFile) == .held)
+            #expect(model.heldUpdates.map(\.copy) == [second])
+            #expect(try trackedCopy(first, in: document).modified == seenDate)
+        }
+    }
+
+    /// Revert to Saved reads the read-only archive again and keeps the held change: the new model holds the same
+    /// snapshot, the replaced one none, and a Save As after the revert writes it once, and its snapshot goes.
+    @Test func revertKeepsTheHeldChangeForSaveAs() async throws {
+        try await PresentedErrors.expectingNone {
+            let url = try makeArchiveFile()
+            let destination = FileManager.default.temporaryDirectory
+                .appendingPathComponent("ArchiveDocumentTests-\(UUID().uuidString).zip")
+            defer {
+                try? FileManager.default.removeItem(at: url)
+                try? FileManager.default.removeItem(at: destination)
+            }
+            let fake = FakeEngine(.readOnly(.rar))
+            try await withEngine(fake) {
+                let (document, copy) = try await documentWithAHeldChange(at: url)
+                defer { document.close() }
+                let replaced = try #require(document.model)
+                let snapshot = try #require(replaced.heldUpdates.first?.snapshot)
+
+                try document.revert(toContentsOf: url, ofType: "com.rarlab.rar-archive")
+                let model = try #require(document.model)
+                #expect(model !== replaced)
+                #expect(replaced.heldUpdates.isEmpty)
+                #expect(model.heldUpdates.map(\.snapshot) == [snapshot])
+                #expect(heldBytes(of: copy, in: document) == "edited elsewhere")
+                #expect(document.hasChangedOpenedFiles)
+
+                try await document.save(to: destination, ofType: "public.zip-archive", for: .saveAsOperation)
+                let write = try #require(fake.writes.last)
+                #expect(heldFolders(of: snapshot, in: write) == [""])
+                #expect(write.changes.additions.count == 1)
+                #expect(!FileManager.default.fileExists(atPath: snapshot.path))
+                #expect(document.model?.heldUpdates.isEmpty == true)
+                #expect(!document.hasChangedOpenedFiles)
+            }
+        }
+    }
+
+    // MARK: - The close review of a read-only archive's held change
+
+    /// The close review's questions (`ArchiveDocument.openedFileQuestion`), each the answers it offered, and the
+    /// Save As runs its Save As… started (`ArchiveDocument.reviewSaveAs`).
+    @MainActor private final class ReviewQuestions {
+        var offered: [[OpenedFilesReview.Answer]] = []
+        var saveAsRuns = 0
+    }
+
+    /// A read-only document with "README.md" opened, changed in another app and held for Save As (the read-only
+    /// archive question answered with Ignore), and the copy's URL.
+    private func documentWithAHeldChange(at url: URL) async throws -> (document: ArchiveDocument, copy: URL) {
+        let document = try readOnlyDocument(at: url, answering: .ignore, ReadOnlyQuestions())
+        let copy = try await watchedCopy(in: document).url
+        try Data("edited elsewhere".utf8).write(to: copy)
+        try await waitUntil { heldBytes(of: copy, in: document) == "edited elsewhere" }
+        try await waitUntil { document.openedFiles.isWatchIdle(copy) }
+        return (document, copy)
+    }
+
+    /// Runs `document`'s close review with no sheet: the first question gets `answer`, any later one Don't
+    /// Update (never Show in Finder, which would open Finder); true when the close goes on.
+    private func closeReview(of document: ArchiveDocument, answering answer: OpenedFilesReview.Answer,
+                             _ questions: ReviewQuestions) async -> Bool {
+        document.openedFileQuestion = { _, answers, reply in
+            questions.offered.append(answers)
+            reply(questions.offered.count == 1 ? answer : .dontUpdate)
+        }
+        return await withCheckedContinuation { continuation in
+            document.reviewOpenedFiles { continuation.resume(returning: $0) }
+        }
+    }
+
+    /// The close review's alert for a copy whose change a read-only archive holds offers Save As… first (Return),
+    /// then Don't Update (Esc) and Show in Finder; each button answers what it says.
+    @Test func closeReviewOffersSaveAsForAHeldChange() {
+        let alert = ArchiveDocument.openedFileChangedAlert(name: "README.md", canUpdate: false, held: true)
+        #expect(alert.messageText.contains("“README.md”"))
+        #expect(alert.informativeText.contains("ZIP or 7z"))
+        #expect(alert.buttons.map(\.title) == [String(localized: "Save As…"), String(localized: "Don't Update"),
+                                               String(localized: "Show in Finder")])
+        #expect(alert.buttons.map { $0.accessibilityIdentifier() } ==
+                ["openedFileChanged.saveAs", "openedFileChanged.dontUpdate", "openedFileChanged.showInFinder"])
+        #expect(alert.buttons[0].keyEquivalent == "\r")
+        #expect(alert.buttons[1].keyEquivalent == "\u{1b}")
+        #expect(ArchiveDocument.answer(to: .alertFirstButtonReturn, canUpdate: false, held: true) == .saveAs)
+        #expect(ArchiveDocument.answer(to: .alertSecondButtonReturn, canUpdate: false, held: true) == .dontUpdate)
+        #expect(ArchiveDocument.answer(to: .alertThirdButtonReturn, canUpdate: false, held: true) == .showInFinder)
+        #expect(ArchiveDocument.answer(to: .cancel, canUpdate: false, held: true) == .showInFinder)
+        // Without a held change a read-only archive's copy can still only be shown or let go.
+        #expect(ArchiveDocument.openedFileAnswers(canUpdate: false, isNew: false) == [.showInFinder, .dontUpdate])
+    }
+
+    /// Save As… in the close review runs Save As; a Save As to ZIP writes the held bytes at the item's place, and
+    /// the review, asked again, finds nothing left, so the close goes on.
+    @Test func saveAsInTheCloseReviewWritesTheHeldChange() async throws {
+        try await PresentedErrors.expectingNone {
+            let url = try makeArchiveFile()
+            let destination = FileManager.default.temporaryDirectory
+                .appendingPathComponent("ArchiveDocumentTests-\(UUID().uuidString).zip")
+            defer {
+                try? FileManager.default.removeItem(at: url)
+                try? FileManager.default.removeItem(at: destination)
+            }
+            let fake = FakeEngine(.readOnly(.rar))
+            try await withEngine(fake) {
+                let (document, copy) = try await documentWithAHeldChange(at: url)
+                defer { document.close() }
+                let snapshot = try #require(document.model?.heldUpdates.first?.snapshot)
+                let questions = ReviewQuestions()
+                document.reviewSaveAs = { [weak document] done in
+                    questions.saveAsRuns += 1
+                    guard let document else { return done(false) }
+                    Task { @MainActor in
+                        do {
+                            try await document.save(to: destination, ofType: "public.zip-archive", for: .saveAsOperation)
+                            done(true)
+                        } catch {
+                            done(false)
+                        }
+                    }
+                }
+
+                let proceeds = await closeReview(of: document, answering: .saveAs, questions)
+                #expect(proceeds)
+                #expect(questions.offered == [[.saveAs, .dontUpdate, .showInFinder]])
+                #expect(questions.saveAsRuns == 1)
+                let write = try #require(fake.writes.last)
+                #expect(write.format == .zip)
+                #expect(heldFolders(of: snapshot, in: write) == [""])
+                #expect(write.changes.additions.count == 1)
+                #expect(document.model?.heldUpdates.isEmpty == true)
+                #expect(!FileManager.default.fileExists(atPath: snapshot.path))
+                #expect(!document.hasChangedOpenedFiles)
+                #expect(document.openedFiles.changed().map(\.url).contains(copy) == false)
+            }
+        }
+    }
+
+    /// Cancelling the Save As that the close review's Save As… started cancels the close: the document stays
+    /// open with the change still held, and nothing is written.
+    @Test func cancelledSaveAsInTheCloseReviewKeepsTheChangeHeld() async throws {
+        try await PresentedErrors.expectingNone {
+            let url = try makeArchiveFile()
+            defer { try? FileManager.default.removeItem(at: url) }
+            let fake = FakeEngine(.readOnly(.rar))
+            try await withEngine(fake) {
+                let (document, copy) = try await documentWithAHeldChange(at: url)
+                defer { document.close() }
+                let questions = ReviewQuestions()
+                document.reviewSaveAs = { done in
+                    questions.saveAsRuns += 1
+                    done(false)
+                }
+
+                let proceeds = await closeReview(of: document, answering: .saveAs, questions)
+                #expect(!proceeds)
+                #expect(questions.offered == [[.saveAs, .dontUpdate, .showInFinder]])
+                #expect(questions.saveAsRuns == 1)
+                #expect(fake.writes.isEmpty)
+                #expect(!document.isClosed)
+                #expect(heldBytes(of: copy, in: document) == "edited elsewhere")
+                #expect(document.hasChangedOpenedFiles)
+                #expect(document.model?.changedOpenedFiles().map(\.url) == [copy])
+            }
+        }
+    }
+
+    /// Don't Update in the close review lets the held change go: the close goes on, nothing is written, and a
+    /// later Save As wouldn't write it.
+    @Test func dontUpdateInTheCloseReviewDropsTheHeldChange() async throws {
+        try await PresentedErrors.expectingNone {
+            let url = try makeArchiveFile()
+            defer { try? FileManager.default.removeItem(at: url) }
+            let fake = FakeEngine(.readOnly(.rar))
+            try await withEngine(fake) {
+                let (document, copy) = try await documentWithAHeldChange(at: url)
+                defer { document.close() }
+                let snapshot = try #require(document.model?.heldUpdates.first?.snapshot)
+                let questions = ReviewQuestions()
+                document.reviewSaveAs = { done in
+                    questions.saveAsRuns += 1
+                    done(false)
+                }
+
+                let proceeds = await closeReview(of: document, answering: .dontUpdate, questions)
+                #expect(proceeds)
+                #expect(questions.offered == [[.saveAs, .dontUpdate, .showInFinder]])
+                #expect(questions.saveAsRuns == 0)
+                #expect(fake.writes.isEmpty)
+                #expect(heldBytes(of: copy, in: document) == nil)
+                #expect(document.model?.heldUpdates.isEmpty == true)
+                #expect(!FileManager.default.fileExists(atPath: snapshot.path))
+                #expect(!document.hasChangedOpenedFiles)
+                #expect(document.model?.saveChanges(as: .zip).additions.isEmpty == true)
+            }
+        }
     }
 }

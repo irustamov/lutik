@@ -6,7 +6,8 @@ import UIKit
 /// as "1 item · 15 bytes uncompressed") pushed UIDocumentViewController's undo/redo group and
 /// SwiftUI's `.confirmationAction` item into "More". Undo and Redo show while the archive can be
 /// edited (`ScreenState.showsUndoRedo`), enabled from `canUndo` / `canRedo`; Save joins them
-/// while there are unsaved edits and is disabled while saving. Read-only archives show nothing.
+/// while there are unsaved edits and is disabled while saving or testing (`ScreenState.isSaveEnabled`).
+/// Read-only archives show nothing.
 ///
 /// On iOS 26 the three share one glass capsule and Save loses its own prominent capsule: UIKit
 /// ignores `sharesBackground` / `hidesSharedBackground` in a group of several items, and a fixed
@@ -64,14 +65,14 @@ import UIKit
         guard let state, let navigationItem else { return }
         var items: [UIBarButtonItem] = []
         if state.showsUndoRedo { items = [undo, redo] }
-        if state.hasChanges { items.append(save) }
+        if state.hasUnsavedEdits { items.append(save) }
         if !items.elementsEqual(group?.barButtonItems ?? [], by: ===) {
             group = items.isEmpty ? nil : UIBarButtonItemGroup(barButtonItems: items, representativeItem: nil)
         }
         if navigationItem.pinnedTrailingGroup !== group { navigationItem.pinnedTrailingGroup = group }
         setEnabled(undo, state.canUndo)
         setEnabled(redo, state.canRedo)
-        setEnabled(save, !state.isSaving)
+        setEnabled(save, state.isSaveEnabled)
     }
 
     private func setEnabled(_ item: UIBarButtonItem, _ enabled: Bool) {
@@ -82,10 +83,10 @@ import UIKit
         guard let state else { return }
         withObservationTracking {
             _ = state.showsUndoRedo
-            _ = state.hasChanges
+            _ = state.hasUnsavedEdits
             _ = state.canUndo
             _ = state.canRedo
-            _ = state.isSaving
+            _ = state.isSaveEnabled
         } onChange: { [weak self] in
             Task { @MainActor in
                 self?.update()

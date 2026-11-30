@@ -55,17 +55,15 @@ struct ArchiveTestReportAPITests {
         }
     }
 
-    /// TEST-PENDING: ws19 implements `LibArchiveReader.test`; until then a real reader falls back to the protocol
-    /// default. Once it lands the known issue is not recorded and this fails: remove the marker and assert the report.
-    @Test func openedZipTestIsNotImplementedUntilWs19() async throws {
+    /// ws19 implements `LibArchiveReader.test`: a real reader no longer falls back to the protocol default.
+    @Test func openedZipTestReturnsCleanReport() async throws {
         let reader = try await Archive.open(at: Corpus.root.appending(path: "zip/deflate.zip"))
-        try await withKnownIssue("TEST-PENDING: ws19 implements LibArchiveReader.test") {
-            _ = try await reader.test(progress: nil)
-            Issue.record("test(progress:) returned; expected .notImplemented")
-        } matching: { issue in
-            guard let error = issue.error as? ArchiveError, case .notImplemented = error else { return false }
-            return true
-        }
+        let report = try await reader.test(progress: nil)
+        #expect(report.isClean)
+        #expect(report.failures.isEmpty)
+        #expect(report.notChecked.isEmpty)
+        #expect(report.checkedCount > 0)
+        #expect(report.coverage == .dataChecksums)
     }
 
     private struct MinimalReader: ArchiveReading {

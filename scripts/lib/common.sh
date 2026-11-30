@@ -7,16 +7,22 @@
 # PROJECT_NAME: the code name the Xcode project and schemes keep (Kernir.xcodeproj).
 APP_NAME=Lutik
 PROJECT_NAME=Kernir
-SCHEME_MAC=KernirMac
+SCHEME_MAC=KernirMac            # App Store build (release-appstore.sh): no Sparkle
+SCHEME_MAC_DIRECT=KernirMacDirect   # GitHub DMG build (release-mac.sh): Sparkle 2 updater
 SCHEME_IOS=KernirIOS
 TEAM_ID=Q42GSJXJKF
 BUNDLE_ID=com.kernir.app
+# Sparkle (DMG build only). The public EdDSA key (the release signer's Keychain, account lutik) must equal SUPublicEDKey
+# in project.yml / App/macOSDirect/Info.plist; verify-dmg.sh checks the shipped app against these.
+SPARKLE_PUBLIC_ED_KEY="vJdp70QBs9JbG4bPANYanyh3X9YebmH7KoFcovzTvZE="
+SPARKLE_FEED_URL="https://lutik.io/appcast.xml"
 
 # ---- Tools (overridable for tests) ----
 XCODEBUILD="${XCODEBUILD:-xcodebuild}"
 NOTARYTOOL="${NOTARYTOOL:-xcrun notarytool}"
 STAPLER="${STAPLER:-xcrun stapler}"
-HDIUTIL="${HDIUTIL:-hdiutil}"
+HDIUTIL="${HDIUTIL:-hdiutil}"   # verify only: diskutil image has no checksum verify
+DISKUTIL="${DISKUTIL:-diskutil}"   # image create/attach, eject (macOS 26+; hdiutil create/attach is deprecated)
 CODESIGN="${CODESIGN:-codesign}"
 SPCTL="${SPCTL:-spctl}"
 SECURITY="${SECURITY:-security}"
@@ -57,13 +63,15 @@ unregister_app() {
   [ -e "$1" ] && "$LSREGISTER" -u "$1" >/dev/null 2>&1 || true
 }
 
-# Unregister every $APP_NAME.app found under the given directories (no-op for missing ones), and
-# every $PROJECT_NAME.app: the product's file name before the Lutik rename, still in old build folders.
+# Unregister every .app and .appex bundle found under the given directories (no-op for missing ones), a given
+# directory that is itself a bundle included: $APP_NAME.app, $PROJECT_NAME.app (the file name before the Lutik
+# rename, still in old build folders) and the bundles nested in them, which Launch Services registers on their own
+# (Sparkle's Frameworks/Sparkle.framework/Versions/B/Updater.app in KernirMacDirect builds, PlugIns/*.appex).
 unregister_apps_under() {
   local d built
   for d in "$@"; do
     [ -d "$d" ] || continue
-    while IFS= read -r built; do unregister_app "$built"; done < <(find "$d" -type d \( -name "$APP_NAME.app" -o -name "$PROJECT_NAME.app" \) 2>/dev/null)
+    while IFS= read -r built; do unregister_app "$built"; done < <(find "$d" -type d \( -name '*.app' -o -name '*.appex' \) 2>/dev/null)
   done
 }
 

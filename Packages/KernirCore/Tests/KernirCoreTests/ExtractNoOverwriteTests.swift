@@ -216,7 +216,7 @@ struct ExtractNoOverwriteTests {
         let out = Self.dest()
         let foreign = out.appendingPathComponent(victim)
         #expect(throws: ExtractionConflictError(paths: [victim])) {
-            try r.extractEntries(selection: nil, to: out, progress: nil, afterClaim: { dest in
+            try r.extractEntries(selection: nil, to: out, progress: nil, drainCompressedTrailer: true, afterClaim: { dest in
                 if dest == victim { Self.writeForeign(at: foreign) }
             })
         }
@@ -240,7 +240,7 @@ struct ExtractNoOverwriteTests {
         let out = Self.dest()
         let foreign = out.appendingPathComponent("d")
         #expect(throws: ExtractionConflictError(paths: ["d"])) {
-            try r.extractEntries(selection: nil, to: out, progress: nil, afterClaim: { dest in
+            try r.extractEntries(selection: nil, to: out, progress: nil, drainCompressedTrailer: true, afterClaim: { dest in
                 if dest == "d/f.txt" { Self.writeForeign(at: foreign) }
             })
         }

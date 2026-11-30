@@ -44,6 +44,13 @@ import UIKit
                   action: #selector(ArchiveNavigationController.renameItem(_:)))
     }
 
+    /// Test Archive, with no key, as on the Mac: reads every item of the archive file (`ScreenState.testArchive`).
+    static var testArchive: UICommand {
+        UICommand(title: String(localized: "Test Archive",
+                                comment: "Menu command (File menu on iPad, the archive's title menu): reads every item of the archive file to find damaged ones."),
+                  action: #selector(ArchiveNavigationController.testArchive(_:)))
+    }
+
     /// The system menus `build` takes out.
     static let removedMenus: [UIMenu.Identifier] = [.format]
 
@@ -97,13 +104,13 @@ import UIKit
         UIMainMenuSystem.shared.setBuildConfiguration(configuration)
     }
 
-    /// File: Close (before iPadOS 26), Save, Get Info and Extract Here, after the stock Close where
+    /// File: Close (before iPadOS 26), Save, Get Info, Test Archive and Extract Here, after the stock Close where
     /// there is one. Edit: Delete with its key, in place of the stock Delete, which has none. No
     /// Format menu (`removedMenus`), which would take ⌘I.
     static func build(_ builder: any UIMenuBuilder) {
         for menu in removedMenus { builder.remove(menu: menu) }
         let file = UIMenu(options: .displayInline,
-                          children: [close, save, newFolder, getInfo, rename, extractHere].compactMap { $0 })
+                          children: [close, save, newFolder, getInfo, testArchive, rename, extractHere].compactMap { $0 })
         if builder.menu(for: .close) != nil {
             builder.insertSibling(file, afterMenu: .close)
         } else {

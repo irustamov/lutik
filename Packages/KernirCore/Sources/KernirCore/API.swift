@@ -269,7 +269,8 @@ public struct ArchiveVolumeError: Error, Sendable, Equatable {
 }
 
 /// Thrown by `Archive.open` and `Archive.previewListing` when the archive's entry names are longer, more numerous or
-/// nest folders deeper than the reader accepts (see `Limit`), before any folder is synthesized. Each folder a path
+/// nest folders deeper than the reader accepts (see `Limit`), before any folder is synthesized; by
+/// `Archive.extractEntryForPreview` for the same names and for `.extractedBytes`. Each folder a path
 /// implies holds that folder's whole path, so a crafted archive could otherwise cost memory and time that grow with the
 /// square of its depth; names a few bytes of compressed data expand to could otherwise fill memory before the first
 /// path is checked. A separate type, not an `ArchiveError` case, so exhaustive switches over `ArchiveError` keep
@@ -306,12 +307,31 @@ public struct ArchiveNestingError: Error, Sendable, Equatable {
         /// directory (records with a new local header offset, or twice as many in all) is held to the same count inside
         /// libarchive, before it allocates them.
         case entryCount
+        /// Only `Archive.extractEntryForPreview`: the entry is longer than its `maxBytes`, or reaching and writing it
+        /// decodes more than 4 × `maxBytes` (data of the entries before it that a solid 7z or RAR, or a tar.gz or
+        /// tar.xz stream, must decode to get there, plus the entry itself).
+        case extractedBytes
     }
     /// The first limit the archive passed, in archive order.
     public let limit: Limit
 
     public init(limit: Limit) {
         self.limit = limit
+    }
+}
+
+/// Thrown by `Archive.extractEntryForPreview` when the destination volume has less space available than the preview
+/// needs (`maxBytes` + 256 MiB), before anything is read or written. A separate type, not an `ArchiveError` case, so
+/// exhaustive switches over `ArchiveError` keep compiling. A free space that cannot be read at all stays `.io`.
+public struct ArchiveSpaceError: Error, Sendable, Equatable {
+    /// Bytes the volume must have available: the clamped `maxBytes` plus the 256 MiB margin.
+    public let needed: Int64
+    /// Bytes the volume had available when the preview checked it.
+    public let available: Int64
+
+    public init(needed: Int64, available: Int64) {
+        self.needed = needed
+        self.available = available
     }
 }
 
@@ -342,6 +362,45 @@ extension Archive {
     public static func previewListing(at url: URL, password: String? = nil, limit: Int) async throws -> ArchivePreviewListing {
         try await LibArchiveReader.previewListing(at: url, password: password, limit: limit)
     }
+
+    /// Extracts one file entry of the archive at `url` to `destination`, for a preview that opens an archive nested in
+    /// an archive (Quick Look). Unlike `open` + `extractToTemporaryFile` it never lists the whole archive and never
+    /// writes or decodes more than its caps allow, so a small crafted archive cannot fill the disk or spin for long.
+    ///
+    /// - One streaming pass over the headers, held to the same preview limits as `previewListing` (an
+    ///   `ArchiveNestingError` past them). Any part of a multi-volume set reads the whole set.
+    /// - `path` is matched like the listing spells it (normalized; a single compressed file such as `a.zip.gz` is
+    ///   one entry named after the file, `a.zip`). The FIRST header with that path is the entry, and the read stops
+    ///   there (the listing shows the last one of duplicates). No match, or a first match that is a folder, symbolic
+    ///   link or device, throws `ArchiveError.entryNotFound(path)`. A hard link is extracted only when its own header
+    ///   carries the data: a pax tar or cpio link with a size above 0 (odc cpio stores the data on every link, newc
+    ///   on the last one). A hard link without data throws `.entryNotFound` too, since the pass never goes back to
+    ///   its target: ustar and GNU tar links, a pax or cpio link of size 0, an earlier member of a newc link group,
+    ///   and links in every other format. An undeclared non-ASCII name is decoded with the encoding
+    ///   detected from that name alone, so in an archive of mixed legacy encodings it may not match the listing.
+    /// - Output: written to a new hidden file in `destination`'s folder (unique name, created exclusively, never
+    ///   through a link, mode 0600) and renamed onto `destination` only once complete; an existing file there is
+    ///   replaced. On any throw, cancellation included, that file is removed: nothing partial ever reaches
+    ///   `destination`. The folder must exist, and a symbolic link at `destination` is refused (`.io`).
+    /// - Caps: an entry longer than `maxBytes` throws `ArchiveNestingError(limit: .extractedBytes)` (one that declares
+    ///   such a size, before decoding). So does decoding more than 4 × `maxBytes` in all: the entry plus the data of
+    ///   earlier entries, of any type, a solid 7z or RAR folder, a compressed tar stream, cab, lha or a streaming zip
+    ///   must decode to reach it, and what a compressed stream (tar.gz, tar.xz...) decodes in all, headers included.
+    ///   Unfiltered tar, cpio, ISO 9660, xar and LHA, and a zip read through its central directory, skip earlier
+    ///   entries without decoding them. In a streaming zip, any earlier entry that is not a regular file (a folder,
+    ///   a link) throws `.extractedBytes` too, whatever its size (skipping it may decode an unknown amount).
+    /// - Before reading, the destination volume must have `maxBytes` + 256 MiB available, else `ArchiveSpaceError`
+    ///   (`needed`: the clamped `maxBytes` + 256 MiB, `available`: what the volume had); a free space that cannot be read throws `.io`.
+    /// - Task cancellation is checked before each header and each data block: `ArchiveError.cancelled`.
+    /// - A missing or wrong password and damaged data throw what `open` and `extract` throw
+    ///   (`.passwordRequired`, `.wrongPassword`, `.corrupted`, ...). An unrelated encrypted entry before the target
+    ///   that the pass must decode (RAR; 7z without a password; a streaming zip) fails the preview the same way.
+    /// - A negative `maxBytes` counts as 0; one too large to add 256 MiB to and multiply by 4 is clamped.
+    public static func extractEntryForPreview(at url: URL, password: String? = nil, path: String, to destination: URL,
+                                              maxBytes: Int64) async throws {
+        try LibArchiveReader.extractEntryForPreview(at: url, password: password, path: path, to: destination,
+                                                    maxBytes: maxBytes)
+    }
 }
 
 // MARK: - Progress
@@ -353,7 +412,8 @@ public typealias ArchiveProgressHandler = @Sendable (_ fraction: Double, _ curre
 
 /// What a test of an archive can vouch for.
 public enum ArchiveIntegrityCoverage: Sendable, Equatable {
-    /// The format stores per-entry data checksums, and they were verified.
+    /// The format stores per-entry data checksums where the writer recorded them, and those were verified
+    /// (a 7z entry without a stored CRC is read but not verified).
     case dataChecksums
     /// Only structure/headers could be verified.
     case headersOnly
@@ -395,7 +455,8 @@ public struct ArchiveTestReport: Sendable, Equatable {
     /// their solid blocks, and the entries never reached. Regular entries outside this set read to their end
     /// without error, verified only as far as `coverage` says. Directories and non-regular entries are never
     /// read. A caller that extracts the complement must pass only non-directory paths (plus empty folders),
-    /// never a directory, because `extract` expands a directory to its whole contents.
+    /// never a directory, because `extract` expands a directory to its whole contents. Includes hardlinks whose
+    /// target is affected.
     public var affectedPaths: Set<String> {
         var paths = Set(notChecked)
         for failure in failures {
@@ -454,6 +515,10 @@ public protocol ArchiveReading: Sendable {
     /// rename (not APFS or HFS+), leaves a brief window in which one could be. Two entries landing on one name
     /// (a case-insensitive volume) keep the archive's order: the later one replaces what this call wrote.
     /// Never applies setuid, setgid or sticky bits; only `mode & 0o777` is written.
+    /// A single compressed stream (tar.gz, tar.bz2, tar.xz...) is read to its end even when the last wanted entry
+    /// comes earlier (the rest is decoded, not written), so its check runs: extracting a few entries can take as
+    /// long as reading the whole archive, and a damaged stream end throws `ArchiveError.corrupted` after the
+    /// wanted entries are in place (they stay, as with a damaged later entry). Cancellation is checked there too.
     func extract(_ paths: [String]?, to directory: URL, progress: ArchiveProgressHandler?) async throws
 
     /// Extracts a single file entry into a unique temporary location and returns its URL

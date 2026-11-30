@@ -16,6 +16,8 @@ struct ArchiveInfoView: View {
     let readOnlyNote: String?
     /// Why the edited comment can't be saved (`ArchiveModel.commentProblem`), shown under the field.
     let commentProblem: String?
+    /// The SHA-256 row's file and state; nil leaves the row out.
+    var checksum: (state: ArchiveWindowState, documentID: ObjectIdentifier, generation: Int, hasPendingChanges: Bool)?
 
     private static let commentFont = NSFont.monospacedSystemFont(ofSize: NSFont.systemFontSize, weight: .regular)
     static let lineHeight = NSLayoutManager().defaultLineHeight(for: commentFont)
@@ -25,6 +27,10 @@ struct ArchiveInfoView: View {
             Section {
                 ForEach(summary.rows, id: \.label) { row in
                     LabeledContent(row.label, value: row.value)
+                }
+                if let checksum {
+                    ChecksumRow(state: checksum.state, documentID: checksum.documentID, generation: checksum.generation,
+                                hasPendingChanges: checksum.hasPendingChanges)
                 }
             }
             .textSelection(.enabled)
@@ -188,8 +194,9 @@ struct ArchiveInfoPopover: View {
                         showsComment: model.showsComment,
                         // Read-only while an operation runs: a save adopts its snapshot when it ends, dropping
                         // text typed meanwhile (the progress sheet doesn't stop the popover).
-                        canEditComment: model.canEditComment && state.progress == nil,
-                        readOnlyNote: ArchiveInfoView.readOnlyNote(for: model), commentProblem: model.commentProblem)
+                        canEditComment: model.canEditComment && !state.isBusy,
+                        readOnlyNote: ArchiveInfoView.readOnlyNote(for: model), commentProblem: model.commentProblem,
+                        checksum: (state, ObjectIdentifier(model), model.snapshotGeneration, state.isEdited))
             // On open and after each save, also one that lands while the size loads (that result is dropped).
             .task(id: model.snapshotGeneration) {
                 if model.infoFileSize == nil { await model.loadInfoFileSize() }

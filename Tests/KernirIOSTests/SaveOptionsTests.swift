@@ -163,6 +163,25 @@ import KernirCore
         #expect(SaveOptionsSheet.canConfirm(settings) == false)
     }
 
+    /// "Before replacing an archive" is stored by Create / Save only: opening the sheet (and Cancel) stores
+    /// nothing, and an unchanged choice leaves the setting unset.
+    @Test func testBeforeReplaceChoiceIsStoredOnConfirmOnly() {
+        let (defaults, suite) = makeTestDefaults("KernirIOSTests.SaveOptions")
+        defer { removeTestDefaults(defaults, suite: suite) }
+        let confirmed = settings(.zip)
+        _ = SaveOptionsSheet(purpose: .saveAsCopy, settings: confirmed, defaults: defaults,
+                             onCancel: {}, onConfirm: { _ in })
+        #expect(defaults.string(forKey: TestBeforeReplaceSettings.key) == nil)
+
+        var handed: ArchiveSaveSettings?
+        SaveOptionsSheet.confirm(confirmed, testBeforeReplace: .ask, defaults: defaults) { handed = $0 }
+        #expect(handed?.format == .zip)
+        #expect(defaults.string(forKey: TestBeforeReplaceSettings.key) == nil)
+
+        SaveOptionsSheet.confirm(confirmed, testBeforeReplace: .neverTest, defaults: defaults) { handed = $0 }
+        #expect(TestBeforeReplaceSettings(defaults: defaults).policy == .neverTest)
+    }
+
     // MARK: - New archive
 
     @Test func newArchiveDefaultsToFirstWritableFormat() {

@@ -70,11 +70,11 @@ cleanup() {
   if [ "$SUCCESS" -ne 1 ]; then rm -f "$DMG" "$DMG.sha256"; fi
   [ -z "$ZIP_DIR" ] || rm -rf "$ZIP_DIR"
   if [ -n "$STAGE" ]; then
-    unregister_app "$STAGE/$APP_NAME.app"
+    unregister_apps_under "$STAGE/$APP_NAME.app"
     rm -rf "$STAGE"
   fi
   # Staged/archived/intermediate copies must never stay registered with Launch Services,
-  # also when archive or hdiutil failed.
+  # also when archive or DMG creation failed.
   unregister_apps_under "$BUILD"
 }
 trap cleanup EXIT
@@ -90,12 +90,12 @@ else
   log "generating project"
   xcodegen generate >&2
   BUILD_NUMBER="$(build_number)"
-  log "archiving $SCHEME_MAC $VERSION ($BUILD_NUMBER)"
+  log "archiving $SCHEME_MAC_DIRECT $VERSION ($BUILD_NUMBER)"
   if [ "$SIGN" = developer-id ]; then
     # Manual signing with the Developer ID identity only (CI has no Apple Development cert).
     $XCODEBUILD archive -quiet \
       -project "$PROJECT_NAME.xcodeproj" \
-      -scheme "$SCHEME_MAC" -configuration Release \
+      -scheme "$SCHEME_MAC_DIRECT" -configuration Release \
       -destination 'generic/platform=macOS' \
       -archivePath "$BUILD/$APP_NAME.xcarchive" \
       -derivedDataPath "$BUILD/DerivedData" \
@@ -110,15 +110,17 @@ else
       -exportOptionsPlist "$SCRIPT_DIR/export/DeveloperID.plist" >&2
     SRC_APP="$BUILD/export/$APP_NAME.app"
   else
-    # Ad hoc ('-') signing still applies entitlements, including the extension sandbox.
+    # Ad hoc ('-') signing still applies entitlements, including the extension sandbox. No hardened runtime:
+    # its library validation refuses the embedded Sparkle.framework at launch (ad hoc code has no Team ID),
+    # and an ad hoc build cannot be notarized anyway. Developer ID keeps the project's runtime.
     $XCODEBUILD archive -quiet \
       -project "$PROJECT_NAME.xcodeproj" \
-      -scheme "$SCHEME_MAC" -configuration Release \
+      -scheme "$SCHEME_MAC_DIRECT" -configuration Release \
       -destination 'generic/platform=macOS' \
       -archivePath "$BUILD/$APP_NAME.xcarchive" \
       -derivedDataPath "$BUILD/DerivedData" \
       MARKETING_VERSION="$VERSION" CURRENT_PROJECT_VERSION="$BUILD_NUMBER" \
-      CODE_SIGN_IDENTITY=- CODE_SIGN_STYLE=Manual DEVELOPMENT_TEAM= >&2
+      CODE_SIGN_IDENTITY=- CODE_SIGN_STYLE=Manual DEVELOPMENT_TEAM= ENABLE_HARDENED_RUNTIME=NO >&2
     SRC_APP="$BUILD/$APP_NAME.xcarchive/Products/Applications/$APP_NAME.app"
   fi
   [ -d "$SRC_APP" ] || die "build did not produce $SRC_APP"
@@ -136,7 +138,8 @@ if [ "$NOTARIZE" -eq 1 ]; then
 fi
 
 log "creating DMG"
-$HDIUTIL create -volname "$APP_NAME $VERSION" -srcfolder "$STAGE" -format UDZO -ov "$DMG" >&2
+# dist/Lutik.dmg was removed above (rm -f), so no overwrite flag is needed.
+$DISKUTIL image create from --format UDZO --volname "$APP_NAME $VERSION" "$STAGE" "$DMG" >&2
 
 if [ "$SIGN" = developer-id ]; then
   log "signing DMG"

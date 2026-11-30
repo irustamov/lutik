@@ -18,9 +18,19 @@ struct PreviewViewControllerTests {
         try await controller.preparePreviewOfFile(at: Self.deflateZip)
 
         #expect(controller.view === bridged)
+        // The engine's extractor is on by default: nested archives open.
+        #expect(controller.extractor is PreviewEntryExtractor)
+        #expect(controller.stack?.isDrillInEnabled == true)
         let hosting = try #require(bridged.subviews.first { $0 is NSHostingView<ArchivePreviewView> })
         bridged.frame = NSRect(x: 0, y: 0, width: 700, height: 500)
         bridged.layoutSubtreeIfNeeded()
         #expect(hosting.frame == bridged.bounds)
+    }
+
+    @Test func withoutAnExtractorDrillInIsOff() async throws {
+        let controller = PreviewViewController()
+        controller.extractor = nil
+        try await controller.preparePreviewOfFile(at: Self.deflateZip)
+        #expect(controller.stack?.isDrillInEnabled == false)
     }
 }

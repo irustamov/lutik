@@ -65,8 +65,8 @@ struct xz {
 };
 
 #if LZMA_VERSION_MAJOR >= 5
-/* Effectively disable the limiter. */
-#define LZMA_MEMLIMIT	UINT64_MAX
+/* Kernir patch 0026: limited (upstream: UINT64_MAX). */
+#define LZMA_MEMLIMIT	kernir_lzma_memlimit_get()
 #else
 /* NOTE: This needs to check memory size which running system has. */
 #define LZMA_MEMLIMIT	(1U << 30)
@@ -422,8 +422,9 @@ set_error(struct archive_read_filter *f, int ret)
 		    "Lzma library error: Cannot allocate memory");
 		break;
 	case LZMA_MEMLIMIT_ERROR:
-		archive_set_error(&f->archive->archive, ENOMEM,
-		    "Lzma library error: Out of memory");
+		/* Kernir patch 0026 */
+		archive_set_error(&f->archive->archive,
+		    ARCHIVE_ERRNO_FILE_FORMAT, KERNIR_LZMA_MEMLIMIT_MESSAGE);
 		break;
 	case LZMA_FORMAT_ERROR:
 		archive_set_error(&f->archive->archive,
@@ -533,6 +534,7 @@ lzip_init(struct archive_read_filter *f)
 	lzma_filter filters[2];
 	unsigned char props[5];
 	uint32_t dicsize;
+	uint64_t memusage; /* Kernir patch 0026 */
 	int log2dic, ret;
 
 	h = __archive_read_filter_ahead(f->upstream, 6, NULL);
@@ -568,6 +570,15 @@ lzip_init(struct archive_read_filter *f)
 	ret = lzma_properties_decode(&filters[0], NULL, props, sizeof(props));
 	if (ret != LZMA_OK) {
 		set_error(f, ret);
+		return (ARCHIVE_FATAL);
+	}
+	/* Kernir patch 0026: lzma_raw_decoder takes no memory limit.
+	 * UINT64_MAX: options liblzma cannot decode. */
+	memusage = lzma_raw_decoder_memusage(filters);
+	if (memusage == UINT64_MAX || memusage > kernir_lzma_memlimit_get()) {
+		free(filters[0].options);
+		set_error(f, memusage == UINT64_MAX ?
+		    LZMA_OPTIONS_ERROR : LZMA_MEMLIMIT_ERROR);
 		return (ARCHIVE_FATAL);
 	}
 	ret = lzma_raw_decoder(&(xz->stream), filters);

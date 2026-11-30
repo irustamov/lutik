@@ -35,6 +35,15 @@
 				<string>E174.1</string>
 			</array>
 		</dict>
+		<!-- ProcessInfo.systemUptime: elapsed time between the app's own events (StagingSweep's sweep interval), never sent off the device. -->
+		<dict>
+			<key>NSPrivacyAccessedAPIType</key>
+			<string>NSPrivacyAccessedAPICategorySystemBootTime</string>
+			<key>NSPrivacyAccessedAPITypeReasons</key>
+			<array>
+				<string>35F9.1</string>
+			</array>
+		</dict>
 	</array>
 </dict>
 </plist>

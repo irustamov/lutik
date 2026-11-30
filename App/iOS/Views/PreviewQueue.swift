@@ -77,6 +77,15 @@ import KernirCore
     /// The file at `index`, if extracted.
     func url(at index: Int) -> URL? { urls[index] }
 
+    /// The file at `index` is `url` from now on: an edit made in the preview went in
+    /// (`ArchiveModel.updateFromPreview`), so swiping back to it shows the edit. Quick Look's page
+    /// on screen is left as it is: it shows the edit already.
+    func replaceFile(at index: Int, with url: URL) {
+        guard files.indices.contains(index), !isCancelled else { return }
+        urls[index] = url
+        failures[index] = nil
+    }
+
     /// The file at `index` for Quick Look: nil until it is extracted, which is asked for now if it
     /// hasn't been (and hasn't failed); `onUpdate` tells when it ends.
     func item(at index: Int) -> URL? {
@@ -103,12 +112,25 @@ import KernirCore
         pump()
     }
 
+    /// Whether Quick Look's page for `index` is a blank one whose file is ready now (`takeRefresh`
+    /// not taken yet).
+    func needsRefresh(at index: Int) -> Bool {
+        placeholders.contains(index) && urls[index] != nil
+    }
+
     /// Whether Quick Look's page for `index` is a blank one whose file is ready now: true once, the
     /// caller then shows it again.
     func takeRefresh(at index: Int) -> Bool {
-        guard placeholders.contains(index), urls[index] != nil else { return false }
+        guard needsRefresh(at: index) else { return false }
         placeholders.remove(index)
         return true
+    }
+
+    /// The refresh `takeRefresh` gave for `index` may have been lost (Quick Look was still paging):
+    /// its page counts as blank again.
+    func restoreRefresh(at index: Int) {
+        guard urls[index] != nil else { return }
+        placeholders.insert(index)
     }
 
     /// Why the file at `index` couldn't be extracted, worded as a tapped row's alert; nil when it

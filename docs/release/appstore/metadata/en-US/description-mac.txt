@@ -1,5 +1,7 @@
 Look inside a ZIP, 7z or RAR without unpacking it. Take out just the file you need, add or remove files, and save the archive back. Select an archive in Finder and press Space to see what's inside.
 
+Lutik is named after our dog. In loving memory of Lutik, a loyal companion whose warmth, joy, and gentle presence brought light into every day. Though Lutik is no longer with us, the love we shared and the memories we made will stay in our hearts forever. Run free across the rainbow bridge, sweet Lutik.
+
 Why I made Lutik
 I kept running into the same problem on my Mac: the built-in tools weren't enough for what I needed. I wanted to look inside an archive, take out one file, drop in another and save it back, without unpacking everything first. So I built Lutik for myself, and now I'm sharing it with everyone, for free.
 
@@ -15,9 +17,14 @@ What you can do
 - Create a new archive from files you pick.
 - Read and edit the comment of a ZIP archive.
 - Save changes with Command-S, undo with Command-Z, like any document.
+- Edit a file from the archive in any app. When you save it there, Lutik picks up the change, and Command-S puts it back into the archive.
+- Check an archive for damage with Test Archive, and get the good files out of a damaged one with Extract Undamaged Items.
+- See the SHA-256 checksum of an archive in Get Info.
+- Open an archive inside an archive in Lutik, or with its default app.
+- Choose whether Lutik tests the original before a save replaces it.
 
 In Finder
-- Select an archive and press Space to see what's inside with Quick Look.
+- Select an archive and press Space to see what's inside with Quick Look. Double-click an archive inside it to look into that one too.
 - Extract Here and Compress from the Services menu when you right-click files.
 
 Formats
@@ -34,5 +41,3 @@ Lutik uses only standard Apple controls and follows your light or dark appearanc
 
 Free and private
 Lutik is free, with no Pro version. It does not collect any data and has no analytics.
-
-Lutik is named after our dog. In loving memory of Lutik, a loyal companion whose warmth, joy, and gentle presence brought light into every day. Though Lutik is no longer with us, the love we shared and the memories we made will stay in our hearts forever. Run free across the rainbow bridge, sweet Lutik.

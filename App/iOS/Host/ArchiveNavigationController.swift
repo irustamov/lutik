@@ -1,4 +1,5 @@
 import UIKit
+import UniformTypeIdentifiers
 
 /// An archive window's navigation controller, and the responder for the document's keyboard and
 /// menu bar commands (`ArchiveCommands`): Save, Delete, Select All, Find, Get Info, Close, Undo,
@@ -8,9 +9,33 @@ final class ArchiveNavigationController: UINavigationController {
     /// Set by the document view controller when a document opens, nil once it closes.
     weak var screenState: ScreenState?
 
+    /// What ⌘V takes (`pasteConfiguration`): the Lutik item of a Copy or Cut, or any file.
+    static let pasteTypes = [ArchiveClipboard.typeIdentifier, UTType.item.identifier]
+
+    override func viewDidLoad() {
+        super.viewDidLoad()
+        pasteConfiguration = UIPasteConfiguration(acceptableTypeIdentifiers: Self.pasteTypes)
+    }
+
     /// The name alert's own while it is up (`ScreenState.renameUndoManager`): the alert may be presented
     /// from here, and its text field finds its undo manager up the responder chain.
     override var undoManager: UndoManager? { screenState?.renameUndoManager ?? super.undoManager }
+
+    /// A nested archive's (#6), presented over its parent: takes the key focus once it has appeared,
+    /// which would otherwise stay with the parent's responder below, so ⌘W, ⌘S and the rest reach
+    /// the nested archive (cf. `NewArchiveFlow`'s sheet host).
+    var takesKeyFocusOnAppear = false
+
+    /// Also with a document open: a nested archive's close gives the key focus back to its parent's
+    /// (`ArchiveDocumentViewController.nestedCloseEnded`).
+    override var canBecomeFirstResponder: Bool {
+        takesKeyFocusOnAppear || screenState != nil || super.canBecomeFirstResponder
+    }
+
+    override func viewDidAppear(_ animated: Bool) {
+        super.viewDidAppear(animated)
+        if takesKeyFocusOnAppear { becomeFirstResponder() }
+    }
 
     /// The folder level on screen: "" at the root, else the top pushed level's path.
     var currentPath: String {
@@ -34,6 +59,12 @@ final class ArchiveNavigationController: UINavigationController {
     /// Get Info ⌘I: the Info sheet, when nothing is presented over the document.
     @objc func getInfo(_ sender: Any?) {
         readyState?.showInfo()
+    }
+
+    /// File > Test Archive: reads every item of the archive file under the progress sheet.
+    @objc func testArchive(_ sender: Any?) {
+        guard let state = readyState, state.canTestArchive else { return }
+        Task { await state.testArchive() }
     }
 
     /// New Folder (⇧⌘N) in the folder on screen, then its name alert.
@@ -79,11 +110,23 @@ final class ArchiveNavigationController: UINavigationController {
         state.cut(ScreenState.topmost(state.deleteTargets()))
     }
 
-    /// Paste (⌘V) into the folder on screen.
+    /// Paste (⌘V) into the folder on screen, through the system's paste path: `UIResponder` hands the
+    /// pasteboard's items to `paste(itemProviders:)` (`pasteConfiguration`), with no paste prompt; a read of
+    /// our own would bring one, and the system may refuse it.
     override func paste(_ sender: Any?) {
         guard let state = readyState, Self.allowsClipboardCommands(state), state.canPaste else { return }
-        let folder = currentPath
-        Task { await state.paste(into: folder) }
+        super.paste(sender)
+    }
+
+    override func paste(itemProviders: [NSItemProvider]) {
+        pasteItems(itemProviders)
+    }
+
+    /// `paste(itemProviders:)`'s paste, under ⌘V's gates; tests await the task.
+    @discardableResult
+    func pasteItems(_ providers: [NSItemProvider]) -> Task<PastePlan?, Never>? {
+        guard let state = readyState, Self.allowsClipboardCommands(state), state.canPaste else { return nil }
+        return state.startPaste(providers, into: currentPath)
     }
 
     override func selectAll(_ sender: Any?) {
@@ -118,9 +161,14 @@ final class ArchiveNavigationController: UINavigationController {
     }
 
     /// Close (⌘W) before iPadOS 26. Not over a sheet or preview: it would stay up over the browser.
+    /// A nested archive's (#6) is its Done, which asks about unsaved edits first.
     @objc func closeArchive(_ sender: Any?) {
         guard let screenState, presentedViewController == nil else { return }
-        screenState.closeDocument?()
+        if screenState.isNestedCopy {
+            screenState.requestDone()
+        } else {
+            screenState.closeDocument?()
+        }
     }
 
     // MARK: - Validation
@@ -133,6 +181,7 @@ final class ArchiveNavigationController: UINavigationController {
         switch action {
         case #selector(saveArchive(_:)): return state.canSaveNow
         case #selector(getInfo(_:)): return state.canShowInfo
+        case #selector(testArchive(_:)): return state.canTestArchive
         case #selector(UIResponderStandardEditActions.delete(_:)): return Self.canDeleteByCommand(state)
         case #selector(UIResponderStandardEditActions.selectAll(_:)),
              #selector(UIResponderStandardEditActions.find(_:)): return true
@@ -169,6 +218,7 @@ final class ArchiveNavigationController: UINavigationController {
     private static let documentActions: Set<Selector> = [
         #selector(saveArchive(_:)),
         #selector(getInfo(_:)),
+        #selector(testArchive(_:)),
         #selector(UIResponderStandardEditActions.delete(_:)),
         #selector(UIResponderStandardEditActions.selectAll(_:)),
         #selector(UIResponderStandardEditActions.find(_:)),

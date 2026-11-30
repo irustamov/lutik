@@ -59,6 +59,42 @@ struct ArchiveRowMenuTests {
         #expect(menu.showsSeparatorAfterDefault)
     }
 
+    /// Open With Default App hides when Lutik itself is the archive's default app (it would reopen it here);
+    /// Open With still lists the other apps.
+    @Test(arguments: [false, true])
+    func openWithDefaultAppHidesWhenLutikIsTheDefault(lutikIsDefault: Bool) {
+        let lutik = Self.app("Lutik")
+        let menu = ArchiveRowMenu(rows: [Self.file("a.zip")], canRun: true,
+                                  appsToOpen: { _ in [lutik, Self.safari] }, defaultApp: { _ in lutik }, name: Self.name,
+                                  isKernir: { lutikIsDefault && $0 == lutik })
+        #expect(menu.defaultAppIsKernir == lutikIsDefault)
+        #expect(menu.showsOpenWithDefaultApp == !lutikIsDefault)
+        #expect(menu.showsOpenWith)
+        #expect(menu.otherApps == [Self.safari])
+    }
+
+    /// A ZIP whose default is Lutik beside a text file (no shared default): Open With Default App still hides,
+    /// by the archive's own default; another app's ZIP keeps it. Each type's default is asked once.
+    @Test(arguments: [false, true])
+    func openWithDefaultAppHidesForAMixedSelectionWhenLutikIsTheArchivesDefault(lutikIsDefault: Bool) {
+        let lutik = Self.app("Lutik")
+        let zipDefault = lutikIsDefault ? lutik : Self.app("Archive Utility")
+        var defaultLookups: [UTType] = []
+        let menu = ArchiveRowMenu(rows: [Self.file("a.zip"), Self.file("b.txt")], canRun: true,
+                                  appsToOpen: { _ in [] },
+                                  defaultApp: { type in
+                                      defaultLookups.append(type)
+                                      return type == .plainText ? Self.textEdit : zipDefault
+                                  },
+                                  name: Self.name, isKernir: { $0 == lutik })
+        #expect(menu.defaultApp == nil)
+        #expect(!menu.defaultAppIsKernir)
+        #expect(menu.archiveDefaultIsKernir == lutikIsDefault)
+        #expect(menu.showsOpenWithDefaultApp == !lutikIsDefault)
+        #expect(!defaultLookups.isEmpty)
+        #expect(defaultLookups.count == Set(defaultLookups).count)
+    }
+
     @Test func aFolderAloneHasNoOpenWithButCanBeShared() {
         let menu = Self.menu([Self.folder("docs")])
         #expect(!menu.showsOpenWith)

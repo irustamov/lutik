@@ -10,13 +10,20 @@ final class CompactWidthUITests: XCTestCase {
         continueAfterFailure = false
     }
 
-    /// Launches at compact width and opens `fixture`. Skips on iPhone.
-    private func launchCompact(fixture: String = "zip/deflate.zip") throws -> XCUIApplication {
+    /// Launches at compact width and opens `fixture`, in the one window: the DEBUG
+    /// `-KernirCloseOtherWindows` hook closes windows other tests left (scene sessions outlive the
+    /// app). With one left, SpringBoard's "1 Hidden Window" pill comes up over the bar's middle on
+    /// every other launch, and the Extract tap opens the window overview instead (iPad iOS 27.2).
+    /// Returns once the hook has finished and `inFront` (by default the archive's `docs` row) is
+    /// in front (`launchClosingOtherWindows`). Skips on iPhone.
+    private func launchCompact(fixture: String = "zip/deflate.zip",
+                               inFront: (XCUIApplication) -> XCUIElement = { $0.row("docs") },
+                               file: StaticString = #filePath, line: UInt = #line) throws -> XCUIApplication {
         // Not `isRegularWidth`: these tests run on iPad under the override, which that would reject.
         try XCTSkipUnless(UIDevice.current.userInterfaceIdiom == .pad, "iPhone is compact anyway")
         let app = XCUIApplication()
         app.launchArguments += ["-KernirCompactWidth"]
-        app.launchOpening(fixture: fixture)
+        app.launchClosingOtherWindows(fixture: fixture, inFront: inFront(app), file: file, line: line)
         return app
     }
 
@@ -39,11 +46,11 @@ final class CompactWidthUITests: XCTestCase {
         XCTAssertTrue(app.navigationBars["docs"].exists)
         app.attachScreenshot("Compact docs")
 
-        app.navigationBars.buttons["BackButton"].tap()
+        app.backButton.tap()
         XCTAssertTrue(app.row("hello.txt").waitForExistence(timeout: 5), "back at the root")
         XCTAssertTrue(app.row("docs/notes.txt").waitForNonExistence(timeout: 5))
 
-        app.navigationBars.buttons["BackButton"].tap()
+        app.backButton.tap()
         XCTAssertTrue(app.waitForLaunchBrowserInFront(timeout: 10), app.debugDescription)
         let sidebar = app.cells.matching(NSPredicate(format: "identifier BEGINSWITH %@", "DOC.sidebar.item"))
         let firstSidebarItem = sidebar.firstMatch
@@ -136,7 +143,7 @@ final class CompactWidthUITests: XCTestCase {
 
     /// The password sheet comes up as a sheet across the window, and unlocks the archive.
     func testCompactPasswordSheet() throws {
-        let app = try launchCompact(fixture: "zip/aes256.zip")
+        let app = try launchCompact(fixture: "zip/aes256.zip", inFront: { $0.secureTextFields["Password"] })
         let field = app.secureTextFields["Password"]
         app.waitForArchive(field)
         app.waitUntilSettled(field)

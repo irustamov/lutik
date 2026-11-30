@@ -31,7 +31,12 @@ extension XCUIApplication {
     /// argument domain over the app's defaults, so the sheet doesn't cover the browser (a launch
     /// with a file doesn't show it either, but other windows iPad restores would). Every UI test
     /// launch has it but WelcomeUITests', whose `-KernirWelcomeReset` launches keep the sheet.
+    /// Every such launch also saves in place without "Test “x” before replacing it?" (`-KernirTestBeforeReplace
+    /// neverTest`, the argument domain over the app's setting); a test that wants the question sets its own.
     func skipWelcomeSheet() {
+        if !launchArguments.contains("-KernirTestBeforeReplace") {
+            launchArguments += ["-KernirTestBeforeReplace", "neverTest"]
+        }
         guard !launchArguments.contains("-KernirWelcomeSeen"), !launchArguments.contains("-KernirWelcomeReset") else {
             return
         }
@@ -43,12 +48,52 @@ extension XCUIApplication {
         skipWelcomeSheet()
         launch()
     }
+
+    /// Launches with the DEBUG `-KernirCloseOtherWindows` hook, which closes every window but the
+    /// one it launches into (scene sessions outlive the app), and waits until the hook has
+    /// finished: it brings hidden windows up one at a time to close them, and one in front would
+    /// take the test's first taps. The hook reports it is done by writing the number of open
+    /// sessions to the `-KernirCloseOtherWindowsDone` file. With `fixture` the fixture hook opens
+    /// it (`launchOpening`), else the launch is past the Welcome sheet; then waits for `inFront`,
+    /// such as the archive's first row, to be on screen and in front. Returns the open-session
+    /// count, or nil (and fails) if the hook didn't finish within `timeout`. Simulator only: the
+    /// marker is a path in the test runner's temporary directory that the app writes and the test
+    /// reads directly, which works only where both share the host's file system (as with
+    /// `launchOpening`'s host fixture path); on a device the hook can't write it and this times out.
+    @discardableResult
+    func launchClosingOtherWindows(fixture: String? = nil, inFront: XCUIElement? = nil, timeout: TimeInterval = 60,
+                                   file: StaticString = #filePath, line: UInt = #line) -> Int? {
+        let marker = FileManager.default.temporaryDirectory
+            .appendingPathComponent("CloseOtherWindowsDone-\(UUID().uuidString).txt")
+        defer { try? FileManager.default.removeItem(at: marker) }
+        launchArguments += ["-KernirCloseOtherWindows", "-KernirCloseOtherWindowsDone", marker.path]
+        if let fixture {
+            launchOpening(fixture: fixture, file: file)
+        } else {
+            launchSkippingWelcome()
+        }
+        let path = marker.path
+        let done = XCTNSPredicateExpectation(predicate: NSPredicate { _, _ in FileManager.default.fileExists(atPath: path) },
+                                             object: nil)
+        guard XCTWaiter().wait(for: [done], timeout: timeout) == .completed,
+              let text = try? String(contentsOf: marker, encoding: .utf8), let count = Int(text) else {
+            XCTFail("The close-other-windows hook didn't finish within \(Int(timeout)) s\n\(debugDescription)",
+                    file: file, line: line)
+            return nil
+        }
+        if let inFront {
+            XCTAssertTrue(inFront.waitUntilHittable(timeout: 10),
+                          "\(inFront) isn't in front after the close-other-windows hook (\(count) open sessions)\n\(debugDescription)",
+                          file: file, line: line)
+        }
+        return count
+    }
 }
 
 extension XCUIApplication {
     /// Taps `name` in the launch browser, which shows the app's folder (where the fixture hook
     /// copies files). The browser lists only the cells on screen, and the folder may hold other
-    /// tests' files too.
+    /// tests' files too, so the cell may need a swipe to come on screen.
     func pickInLaunchBrowser(_ name: String, file: StaticString = #filePath, line: UInt = #line) {
         let cell = cells.matching(NSPredicate(format: "identifier BEGINSWITH %@", "\(name),")).firstMatch
         let files = collectionViews["File View"].firstMatch
@@ -102,9 +147,14 @@ extension XCUIApplication {
             _ = cell.waitForExistence(timeout: 5)
             if !cell.exists, failIfEmpty() { return }
         }
+        var swiped = false
         for _ in 0..<15 where !(cell.exists && cell.isHittable) {
             files.swipeUp(velocity: .slow)
+            swiped = true
         }
+        // A tap while the list still glides after the swipe only stops it, and nothing opens
+        // (iPhone iOS 17.4: the cell moved about 5 pt after the tap). Let the cell come to rest first.
+        if swiped, cell.exists { _ = waitForStableFrame(cell, hittable: true) }
         XCTAssertTrue(cell.exists, "\(name) is not in the browser\n\(debugDescription)", file: file, line: line)
         XCTAssertTrue(cell.isHittable, "\(name) is not on screen in the browser\n\(debugDescription)",
                       file: file, line: line)
@@ -152,7 +202,7 @@ extension XCUIApplication {
 
     /// Reads `element.frame` every 0.2 s until it is the same on three reads in a row (and, with
     /// `hittable`, the element is hittable on each), or `timeout` passes. Returns whether it settled.
-    private func waitForStableFrame(_ element: XCUIElement, timeout: TimeInterval = 5, hittable: Bool) -> Bool {
+    func waitForStableFrame(_ element: XCUIElement, timeout: TimeInterval = 5, hittable: Bool) -> Bool {
         let deadline = Date().addingTimeInterval(timeout)
         var last = element.frame
         var stableReads = 0
@@ -176,8 +226,11 @@ extension XCUIApplication {
     /// tab bar gets a 0.5 s look, at compact width (iPhone, or iPad with `-KernirCompactWidth`) 5 s.
     /// Wherever the tab bar doesn't show up in that time, only the button's own frame + hittable
     /// check applies.
+    /// iOS 17 has no launch view: New Archive is the full-screen browser's own create button in
+    /// its navigation bar, which UIKit labels "Add" (`localizedCreateDocumentActionTitle` doesn't
+    /// reach it), so it is found by its identifier.
     func tapNewArchive(file: StaticString = #filePath, line: UInt = #line) {
-        let button = buttons["New Archive"].firstMatch
+        let button = XCTestCase.hasLaunchView ? buttons["New Archive"].firstMatch : browserCreateButton
         XCTAssertTrue(button.waitForExistence(timeout: 15), "no New Archive button\n\(debugDescription)",
                       file: file, line: line)
         let tabBar = tabBars["DOC.browsingModeTabBar"].firstMatch
@@ -191,5 +244,14 @@ extension XCUIApplication {
         }
         guard waitUntilSettled(button, waitForKeyboard: false, file: file, line: line) else { return }
         button.tap()
+    }
+
+    /// The system browser's create button (iOS 17's New Archive), by its UIKit identifier
+    /// ("FullDocumentManagerViewControllerNavigationBarCreateButtonIdentifier" on iPhone), in a
+    /// navigation bar. Verified on iPhone iOS 17.4 only: there is no iPad iOS 17 simulator, so the
+    /// iPad identifier is untested.
+    var browserCreateButton: XCUIElement {
+        navigationBars.buttons.matching(NSPredicate(format: "identifier CONTAINS %@", "CreateButtonIdentifier"))
+            .firstMatch
     }
 }

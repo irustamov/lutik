@@ -16,7 +16,8 @@ struct ArchiveWindowView: View {
             // SwiftUI's subtitle: with the bridged toolbar, the window draws this and not `NSWindow.subtitle`.
             // It replaces AppKit's own subtitle, so it says "Edited" itself.
             .navigationSubtitle(Self.subtitle(format: state.model?.format, fileType: actions.document?.fileType,
-                                              fileSize: state.fileSize, isEdited: state.isEdited))
+                                              fileSize: state.fileSize, isEdited: state.isEdited,
+                                              parentName: state.nestedParentName))
             .searchable(text: $state.searchText, placement: .toolbar)
             .onChange(of: state.searchText) { _, query in
                 applySearch(query)
@@ -117,19 +118,28 @@ struct ArchiveWindowView: View {
 
     /// "ZIP · 4.2 MB", or just the format for an unsaved document, then " — Edited" while there
     /// are unsaved changes. A locked document has no model, so its format comes from its file
-    /// type; zip-based packages (jar, apk…) read as ZIP.
-    static func subtitle(format: ArchiveFormat?, fileType: String?, fileSize: Int64?, isEdited: Bool) -> String {
+    /// type; zip-based packages (jar, apk…) read as ZIP. An inner archive's untitled copy adds its parent,
+    /// `parentName`: "7z · 120 MB — in “outer.zip”", or "In “outer.zip”" with neither format nor size known.
+    static func subtitle(format: ArchiveFormat?, fileType: String?, fileSize: Int64?, isEdited: Bool,
+                         parentName: String? = nil) -> String {
         let format = format ?? fileType.flatMap { type in
             KernirDocumentTypes.format(forTypeIdentifier: type)
                 ?? (UTType(type)?.conforms(to: .zip) == true ? .zip : nil)
         }
         let name = format?.displayName
         let size = fileSize.map(KernirFormat.size)
-        let details = if let name, let size {
+        var details = if let name, let size {
             String(localized: "\(name) · \(size)",
                    comment: "Archive window subtitle. %1$@ = archive format (e.g. “ZIP”), %2$@ = file size (e.g. “4.2 MB”).")
         } else {
             name ?? size ?? ""
+        }
+        if let parentName {
+            details = details.isEmpty
+                ? String(localized: "In “\(parentName)”",
+                         comment: "Subtitle of an archive opened from inside another archive when neither its format nor its size is known (a locked one). %@ = the outer archive's name.")
+                : String(localized: "\(details) — in “\(parentName)”",
+                         comment: "Subtitle of an archive opened from inside another archive. %1$@ = format and size (e.g. “7z · 120 MB”), %2$@ = the outer archive's name.")
         }
         guard isEdited else { return details }
         return details.isEmpty

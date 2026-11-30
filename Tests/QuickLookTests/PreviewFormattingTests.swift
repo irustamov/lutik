@@ -67,6 +67,23 @@ struct PreviewFormattingTests {
         #expect(PreviewFormatting.tooLargeTitle == "Archive too large to preview")
     }
 
+    /// Opening an inner archive can fail for I/O or a full disk too, not only damage: the description stays neutral.
+    @Test func nestedLevelText() {
+        #expect(PreviewFormatting.cantPreviewTitle == "Can't preview this archive")
+        #expect(PreviewFormatting.cantPreviewDescription == "Open it in Lutik to see what's inside.")
+        #expect(PreviewFormatting.backTitle == "Back")
+        #expect(PreviewFormatting.loadingLabel == "Loading archive")
+    }
+
+    /// The app's wording for `ArchiveSpaceError` (App/Shared/ArchiveError+Localized.swift), with the shortfall as
+    /// a file size; no shortfall reads without a size, not "Zero KB".
+    @Test func notEnoughSpaceText() {
+        #expect(PreviewFormatting.notEnoughSpaceTitle == "There isn't enough free space to preview this item.")
+        let size = ByteCountFormatter.string(fromByteCount: 1_500_000_000, countStyle: .file)
+        #expect(PreviewFormatting.notEnoughSpaceDescription(shortfall: 1_500_000_000) == "Free up \(size) and try again.")
+        #expect(PreviewFormatting.notEnoughSpaceDescription(shortfall: 0) == "Free up some space and try again.")
+    }
+
     @Test func volumePartText() {
         #expect(PreviewFormatting.volumePartTitle(1) == "Part 1 of a split archive")
         #expect(PreviewFormatting.volumePartTitle(3) == "Part 3 of a split archive")

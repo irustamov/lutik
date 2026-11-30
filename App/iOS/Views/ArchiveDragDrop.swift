@@ -3,163 +3,9 @@ import SwiftUI
 import UniformTypeIdentifiers
 import KernirCore
 
-// Drag and drop (iPad; iOS 13.4 `onDrag` / `onDrop`). A row drags out as a file extracted only
-// when the drop asks for it; files dropped on the list or on a folder row are added the way ＋
-// adds them. The wiring sits behind two modifiers, so the row's structure can change around it.
-
-extension View {
-    /// Drags the entry at `path` out of the archive.
-    func archiveDragSource(_ state: ScreenState, path: String) -> some View {
-        onDrag { state.dragProvider(for: path) }
-    }
-
-    /// Takes drops into the archive folder `directory`. A folder row (`highlightsRow`) shows it
-    /// is the target while a drop it would take hovers over it.
-    func archiveDropTarget(_ state: ScreenState, directory: String, isEnabled: Bool = true,
-                           highlightsRow: Bool = false) -> some View {
-        modifier(ArchiveDropTarget(state: state, directory: directory, isEnabled: isEnabled,
-                                   highlightsRow: highlightsRow))
-    }
-}
-
-private struct ArchiveDropTarget: ViewModifier {
-    let state: ScreenState
-    let directory: String
-    let isEnabled: Bool
-    let highlightsRow: Bool
-    @State private var isTargeted = false
-
-    func body(content: Content) -> some View {
-        if isEnabled {
-            let target = content
-                .onDrop(of: [.item], delegate: FolderDropDelegate(state: state, directory: directory,
-                                                                  isTargeted: $isTargeted))
-            if highlightsRow {
-                target.listRowBackground(isTargeted ? Color.accentColor.opacity(0.2) : nil)
-            } else {
-                target
-            }
-        } else {
-            content
-        }
-    }
-}
-
-// MARK: - The space below the rows
-
-// On the iPad the List's UICollectionView takes a drop over its empty space below the rows itself
-// and refuses it: neither the List's `.onDrop` nor a view behind the List ever sees it (found on a
-// device). A layer above the list does, as the empty level's layer does: a level that
-// lists rows gets one over the space below its lowest row on screen. Rows report their bottom
-// edges for it; it never covers a row, so rows keep their taps and their own drop targets.
-
-extension View {
-    /// Reports this row's bottom edge to `bottoms` while the row is on screen.
-    func archiveRowBottom(_ id: String, in bottoms: ArchiveRowBottoms) -> some View {
-        modifier(ArchiveRowBottomReport(id: id, bottoms: bottoms))
-    }
-}
-
-/// A row leaves when a subfolder is pushed or a full-screen preview covers it, and comes back
-/// unmoved on the way back: no geometry change then, so it reports its last bottom edge again.
-private struct ArchiveRowBottomReport: ViewModifier {
-    let id: String
-    let bottoms: ArchiveRowBottoms
-    @State private var last: CGFloat?
-
-    func body(content: Content) -> some View {
-        content
-            .onGeometryChange(for: CGFloat.self) { $0.frame(in: .global).maxY } action: { bottom in
-                last = bottom
-                bottoms.set(id, bottom)
-            }
-            .onAppear { if let last { bottoms.set(id, last) } }
-            .onDisappear { bottoms.set(id, nil) }
-    }
-}
-
-/// The bottom edges (global) of one level's rows on screen, for its drop layer below them.
-@MainActor @Observable final class ArchiveRowBottoms {
-    /// A row's cell reaches a little below its content (the row's inset): the layer starts below that.
-    nonisolated static let rowBottomInset: CGFloat = 8
-    /// A shorter gap gets no layer: too small to aim a drop at, and a scroll that starts there scrolls.
-    nonisolated static let minimumLayerHeight: CGFloat = 44
-
-    private var bottoms: [String: CGFloat] = [:]
-
-    var lowestRowBottom: CGFloat? { bottoms.values.max() }
-
-    /// `bottom` nil: the row went (scrolled away, deleted, hidden by a search).
-    func set(_ id: String, _ bottom: CGFloat?) {
-        if bottoms[id] != bottom { bottoms[id] = bottom }
-    }
-
-    /// The layer's height at the bottom of the list (`list`, global): nil with no row on screen (an
-    /// empty level has its own layer) or a gap shorter than `minimumLayerHeight`.
-    nonisolated static func dropLayerHeight(lowestRowBottom: CGFloat?, in list: CGRect) -> CGFloat? {
-        guard let lowestRowBottom else { return nil }
-        let top = max(0, lowestRowBottom + rowBottomInset - list.minY)
-        let height = list.height - top
-        return height >= minimumLayerHeight ? height : nil
-    }
-}
-
-/// The drop layer over the space below a level's rows, into the folder on screen (`directory`). A long
-/// press on it shows ＋'s Paste. Its own view, so only it redraws as the rows move.
-struct ArchiveDropLayerBelowRows: View {
-    let state: ScreenState
-    let directory: String
-    let rowBottoms: ArchiveRowBottoms
-
-    var body: some View {
-        // Read here, in `body`, so Observation redraws the layer when the lowest row moves.
-        let lowestRowBottom = rowBottoms.lowestRowBottom
-        GeometryReader { proxy in
-            if let height = ArchiveRowBottoms.dropLayerHeight(lowestRowBottom: lowestRowBottom,
-                                                              in: proxy.frame(in: .global)) {
-                Color.clear
-                    .contentShape(Rectangle())
-                    .archiveEmptySpaceMenu(state, folder: directory)
-                    .archiveDropTarget(state, directory: directory)
-                    .accessibilityHidden(true)
-                    .frame(height: height)
-                    .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .bottom)
-            }
-        }
-    }
-}
-
-/// Drops on one archive folder. A refused drop shows the forbidden badge: read-only, locked,
-/// saving, Text Encoding reading the archive again, or an entry dragged out of this same archive
-/// (by design) unless every item is a row of it that this folder takes: those move.
-struct FolderDropDelegate: DropDelegate {
-    let state: ScreenState
-    let directory: String
-    var isTargeted: Binding<Bool>?
-
-    func dropUpdated(info: DropInfo) -> DropProposal? {
-        let proposal = state.dropProposal(hovering: info.itemProviders(for: [.item]),
-                                          conforms: info.hasItemsConforming(to:), into: directory)
-        setTargeted(proposal.operation == .copy || proposal.operation == .move)
-        return proposal
-    }
-
-    func dropExited(info: DropInfo) {
-        setTargeted(false)
-    }
-
-    func performDrop(info: DropInfo) -> Bool {
-        setTargeted(false)
-        let providers = info.itemProviders(for: [.item])
-        // This archive's own rows move (in-archive move); anything else goes the way ＋ adds it.
-        if state.performMoveDrop(providers, into: directory) { return true }
-        return state.acceptDrop(providers, to: directory)
-    }
-
-    private func setTargeted(_ targeted: Bool) {
-        if isTargeted?.wrappedValue != targeted { isTargeted?.wrappedValue = targeted }
-    }
-}
+// Drag and drop (iPad). A row drags out as a file extracted only when the drop asks for it; files
+// dropped on the list or on a folder row are added the way ＋ adds them. The UIKit list
+// (`ArchiveListController+DragDrop.swift`) is the drag source and the drop target; this is the state's half.
 
 // MARK: - ScreenState
 
@@ -185,7 +31,8 @@ extension ScreenState {
         return Self.makeDragProvider(name: item.name, type: type, marker: dragMarkerType,
                                      itemMarker: registerDraggedRow(item.path), path: item.path) { [weak self] in
             guard let model = await self?.model else { throw ArchiveError.entryNotFound(path) }
-            return try await model.localFileURL(for: path)
+            // A hand-over: the receiver may move or delete what it gets, so never the user's own added file.
+            return try await model.localFileURL(for: path, purpose: .handOver)
         }
     }
 
@@ -238,9 +85,9 @@ extension ScreenState {
         return DropProposal(operation: canAdd && !isFromThisDocument && offersFile ? .copy : .forbidden)
     }
 
-    /// The proposal while a drop hovers. SwiftUI hands out a drop's item providers only in
-    /// `performDrop`: a drag from another app (Files) has none before, so `conforms` (the drop's
-    /// `hasItemsConforming(to:)`, valid throughout) decides then by the types the drag offers.
+    /// The proposal while a drop hovers. With the drag's item providers at hand (the UIKit list's drop
+    /// session hands them out while it hovers) they decide; a drag with no providers yet goes by `conforms`
+    /// (the drop's `hasItemsConforming(to:)`, valid throughout), the types the drag offers.
     /// This archive's own rows propose a move into `directory` when it takes them (`canMove`); without
     /// providers they are found by their item markers' types (`hoveringDraggedPaths`).
     func dropProposal(hovering providers: [NSItemProvider], conforms: ([UTType]) -> Bool,
@@ -268,17 +115,14 @@ extension ScreenState {
     }
 
     /// Where a drop on `item`'s row goes: a folder row into that folder, a file row into the level
-    /// it is listed in (`level`). Every row is a drop target, through `FolderDropDelegate` as the
-    /// empty level's layer and the list's own area: once a level lists anything that layer goes, and
-    /// the `onInsert` the list had didn't take a drop from Files on the iPad (the second drop into a
-    /// new archive).
+    /// it is listed in (`level`). Every row is a drop target (`ArchiveListController`), the space
+    /// around and below the rows and an empty level drop into the level on screen.
     func dropDirectory(forRow item: ArchiveItem, in level: String) -> String {
         item.isDirectory ? item.path : level
     }
 
-    /// Takes a drop into `directory` when its proposal is copy: a row's `performDrop` (a folder row,
-    /// a file row for its level), the list's own area's, the layer's below the rows and the empty
-    /// level's layer's, all into the folder on screen. False when refused.
+    /// Takes a drop into `directory` when its proposal is copy: on a folder row into the folder, else into
+    /// the folder on screen (`ArchiveListController`'s `performDrop`). False when refused.
     func acceptDrop(_ providers: [NSItemProvider], to directory: String) -> Bool {
         guard dropProposal(isFromThisDocument: isFromThisDocument(providers),
                            offersFile: Self.offersFile(providers)).operation == .copy else { return false }
@@ -294,8 +138,10 @@ extension ScreenState {
     /// Receives dropped items into a temporary folder, then adds them to `directory` through
     /// `add(_:to:)`: staging, and the Replace alert for same-named items, as for ＋. Items dragged
     /// out of this document are left out.
-    func addDropped(_ providers: [NSItemProvider], to directory: String) async {
-        guard let items = startReceiving(providers) else { return }
+    /// `exactNames`: providers whose suggested name is final (Paste's default names), see `DroppedItem.name`.
+    func addDropped(_ providers: [NSItemProvider], to directory: String,
+                    exactNames: Set<ObjectIdentifier> = []) async {
+        guard let items = startReceiving(providers, exactNames: exactNames) else { return }
         await addReceived(items, to: directory)
     }
 
@@ -310,14 +156,14 @@ extension ScreenState {
     /// archive, or Text Encoding reads it again, the user is told so and nothing loads. Nothing either,
     /// silently, while Extract's conflict questions are open (`pendingExtraction`; the drop proposal
     /// forbids it then, through `canAdd`).
-    private func startReceiving(_ providers: [NSItemProvider]) -> DroppedItems? {
+    private func startReceiving(_ providers: [NSItemProvider], exactNames: Set<ObjectIdentifier> = []) -> DroppedItems? {
         let foreign = providers.filter { !$0.registeredTypeIdentifiers.contains(dragMarkerType) }
         guard canEdit, !isLocked, pendingExtraction == nil, !foreign.isEmpty else { return nil }
         guard !isBusy else {
             refuseAddingWhileBusy(count: foreign.count)
             return nil
         }
-        return DroppedItems(foreign)
+        return DroppedItems(foreign, exactNames: exactNames)
     }
 
     /// A search that hides a received item clears, as after New Folder: the item was added but would
@@ -370,12 +216,19 @@ struct DroppedItems: Sendable {
     let items: [DroppedItem]
     let skipped: Int
 
-    init(_ providers: [NSItemProvider]) {
+    /// `exactNames`: the providers whose suggested name is final, whatever extension the received file has.
+    init(_ providers: [NSItemProvider], exactNames: Set<ObjectIdentifier> = []) {
         var items: [DroppedItem] = []
         var skipped = 0
+        // Unnamed image data is named as Paste names it, numbered within the drop.
+        var dataNames: Set<String> = []
         for provider in providers {
             if let type = DroppedItem.fileType(of: provider) {
-                items.append(DroppedItem(provider, type: type))
+                let unnamedImage = (provider.suggestedName ?? "").isEmpty && UTType(type)?.conforms(to: .image) == true
+                let dataName = unnamedImage
+                    ? StagingArea.uniqueName(ScreenState.pastedImageName(type), among: &dataNames) : nil
+                items.append(DroppedItem(provider, type: type, suggestedName: provider.suggestedName, dataName: dataName,
+                                         exactName: exactNames.contains(ObjectIdentifier(provider))))
             } else {
                 skipped += 1
             }
@@ -420,13 +273,59 @@ final class DroppedItem: @unchecked Sendable {
 
     /// Starts loading `provider`'s file of `type` now, copied under `name` (a test seam: a name
     /// NSItemProvider can't name its own copy by makes it fail the load before `name` is used).
-    init(_ provider: NSItemProvider, type: String, suggestedName name: String?) {
+    /// `dataName`: the name image data that loads only as data takes when `name` is empty
+    /// (`ScreenState.pastedImageName` when nil). `exactName`: `name` is final, the received file's extension adds
+    /// nothing (`name(suggested:received:exact:)`).
+    init(_ provider: NSItemProvider, type: String, suggestedName name: String?, dataName: String? = nil,
+         exactName: Bool = false) {
         folder = FileManager.default.temporaryDirectory
             .appendingPathComponent(Self.folderPrefix + UUID().uuidString, isDirectory: true)
         let loading = provider.loadFileRepresentation(forTypeIdentifier: type) { [self] url, error in
-            finish(Result { try copy(url, error: error, suggestedName: name) })
+            if url == nil, !Self.isCancellation(error), lock.withLock({ result == nil }),
+               let image = UTType(type), PickedMedia.mayLoadIntoMemory([image]) {
+                // Image data another app put on the pasteboard may load as data only ("Cannot load
+                // representation"): written out under the same name.
+                loadData(provider, type: type, suggestedName: name, dataName: dataName, exactName: exactName,
+                         fileError: error)
+                return
+            }
+            finish(Result { try copy(url, error: error, suggestedName: name, exact: exactName) })
         }
-        lock.withLock { if result == nil { progress = loading } }
+        // The data fallback may have started already: its load is the one to cancel.
+        track(loading, keepingStarted: true)
+    }
+
+    /// Holds `loading` for `discard` to cancel. An item that has an outcome already (discarded, cancelled or
+    /// finished while the load was starting) cancels it straight away: nothing would, later. `keepingStarted`:
+    /// the file load doesn't replace the data fallback's, which may have started first.
+    func track(_ loading: Progress, keepingStarted: Bool = false) {
+        let cancelNow = lock.withLock { () -> Bool in
+            if result != nil { return true }
+            if !keepingStarted || progress == nil { progress = loading }
+            return false
+        }
+        if cancelNow { loading.cancel() }
+    }
+
+    /// A load that ended because it was cancelled (`discard`, the drop's cancel).
+    private static func isCancellation(_ error: (any Error)?) -> Bool {
+        error is CancellationError || (error as? CocoaError)?.code == .userCancelled
+    }
+
+    /// The data fallback for an image whose file didn't load: the data, written as the file.
+    private func loadData(_ provider: NSItemProvider, type: String, suggestedName name: String?, dataName: String?,
+                          exactName: Bool, fileError: (any Error)?) {
+        let loading = provider.loadDataRepresentation(forTypeIdentifier: type) { [self] data, _ in
+            finish(Result {
+                guard let data else { throw fileError ?? CocoaError(.fileReadUnknown) }
+                let received = URL(fileURLWithPath: dataName ?? ScreenState.pastedImageName(type))
+                try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+                let target = folder.appendingPathComponent(Self.name(suggested: name, received: received, exact: exactName))
+                try data.write(to: target, options: .withoutOverwriting)
+                return target
+            })
+        }
+        track(loading)
     }
 
     /// The type to load: the provider's most faithful (first) file or folder type, or nil when
@@ -441,7 +340,8 @@ final class DroppedItem: @unchecked Sendable {
     /// `fileType(of:)` on a provider's or a pasteboard item's types; `named`: it has a suggested name. A
     /// pasteboard item's types are metadata: Paste's gate reads them without the paste prompt.
     static func fileType(in identifiers: [String], named: Bool) -> String? {
-        let types = identifiers.filter { !$0.hasPrefix(ScreenState.dragMarkerPrefix) }
+        // UIKit's archived UIImage (`UIPasteboard.image`) is no file: the image types beside it are.
+        let types = identifiers.filter { !$0.hasPrefix(ScreenState.dragMarkerPrefix) && $0 != "com.apple.uikit.image" }
         let named = named || types.contains(UTType.fileURL.identifier)
         return types.first { identifier in
             guard let type = UTType(identifier), !type.conforms(to: .url) else { return false }
@@ -493,10 +393,10 @@ final class DroppedItem: @unchecked Sendable {
     }
 
     /// Copies the received file (or folder) into `folder` under the name it was dropped as.
-    private func copy(_ received: URL?, error: (any Error)?, suggestedName: String?) throws -> URL {
+    private func copy(_ received: URL?, error: (any Error)?, suggestedName: String?, exact: Bool = false) throws -> URL {
         guard let received else { throw error ?? CocoaError(.fileReadUnknown) }
         try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
-        let target = folder.appendingPathComponent(Self.name(suggested: suggestedName, received: received))
+        let target = folder.appendingPathComponent(Self.name(suggested: suggestedName, received: received, exact: exact))
         try FileManager.default.copyItem(at: received, to: target)
         return target
     }
@@ -504,12 +404,13 @@ final class DroppedItem: @unchecked Sendable {
     /// The provider's suggested name, with the received file's extension when it lacks it (a
     /// suggested name may leave the extension out); the received file's name without one. Every
     /// "/" scalar is replaced, also one a combining mark follows (`.literal`: a plain search
-    /// compares whole characters and skips it).
-    static func name(suggested: String?, received: URL) -> String {
+    /// compares whole characters and skips it). `exact`: the suggested name is final (a default name Paste gave):
+    /// the received file's extension, which the system's temporary file may or may not have, is not added.
+    static func name(suggested: String?, received: URL, exact: Bool = false) -> String {
         let suggested = (suggested ?? "").replacingOccurrences(of: "/", with: "-", options: .literal)
         guard !suggested.isEmpty, suggested != ".", suggested != ".." else { return received.lastPathComponent }
         let ext = received.pathExtension
-        if ext.isEmpty || suggested.lowercased().hasSuffix("." + ext.lowercased()) {
+        if exact || ext.isEmpty || suggested.lowercased().hasSuffix("." + ext.lowercased()) {
             return suggested
         }
         return suggested + "." + ext

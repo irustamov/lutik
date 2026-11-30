@@ -23,11 +23,28 @@ enum PreviewContent: Equatable, Sendable {
     /// `openedPart` is the part number opened; 0 is a spanned zip opened at its `.zip` (its last part).
     case volumePart(openedPart: Int)
     /// The archive passes the preview's fixed limits (`ArchiveNestingError` from `previewListing`): entries, name
-    /// bytes, folder bytes or ancestor work. Lutik's own limits are higher, so it usually can still open it.
+    /// bytes, folder bytes or ancestor work. For a nested archive also: `Archive.extractEntryForPreview` throwing
+    /// `.extractedBytes` (its byte cap) or one of the same listing limits while it walks the outer archive's
+    /// headers (entries, name bytes), and `NestedPreviewStack.open` once the nested chain's byte budget is spent
+    /// (nothing extracted). Lutik's own limits are higher, so it usually can still open it.
     /// Not a guarantee: `.entryCount` can also come from limits that block `Archive.open` too (more than 4,000,000
     /// headers; a xar with more than 1,024 extended attributes on one file, see PatchedNameRefusal.swift), so for
     /// such crafted or extreme archives "open in Lutik" may not hold.
     case tooLarge
+    /// `Archive.extractEntryForPreview` threw `ArchiveSpaceError`: the volume of the temporary folder has too little
+    /// free space for the inner archive. `shortfall` is `needed` − `available` in bytes (0 when not positive,
+    /// `Int64.max` when that overflows), the size the description asks to free up.
+    case notEnoughSpace(shortfall: Int64)
+}
+
+extension ArchiveSpaceError {
+    /// `needed` − `available`, at least 0; `Int64.max` when that overflows (as the app's
+    /// `ArchiveSpaceError.shortfall`).
+    var previewShortfall: Int64 {
+        let (difference, overflow) = needed.subtractingReportingOverflow(available)
+        if overflow { return needed > available ? .max : 0 }
+        return max(difference, 0)
+    }
 }
 
 extension ArchiveNestingError {
@@ -35,7 +52,7 @@ extension ArchiveNestingError {
     /// single path and bind `Archive.open` alike, so for them "open it in Lutik" would be wrong.
     var isPreviewBudget: Bool {
         switch limit {
-        case .entryCount, .totalPathBytes, .folderBytes, .ancestorWork: true
+        case .entryCount, .totalPathBytes, .folderBytes, .ancestorWork, .extractedBytes: true
         case .depth, .pathLength, .combiningMarks: false
         }
     }
@@ -55,14 +72,28 @@ enum PreviewLoader {
     ) async throws -> PreviewContent {
         do {
             return .listing(try await list(url, limit))
-        } catch ArchiveError.passwordRequired, ArchiveError.wrongPassword {
-            return .passwordProtected(Archive.detectFormat(at: url))
-        } catch ArchiveError.unsupportedEncryption(let format) {
-            return .passwordProtected(format)
-        } catch let error as ArchiveVolumeError {
-            return .volumePart(openedPart: error.openedPart)
-        } catch let error as ArchiveNestingError where error.isPreviewBudget {
-            return .tooLarge
+        } catch {
+            guard let content = content(for: error, at: url) else { throw error }
+            return content
+        }
+    }
+
+    /// The placeholder for an error from listing `url` (or extracting it, for a nested level); nil for the errors
+    /// that have none and go to the generic preview. `url` is nil when there is no file to detect a format from.
+    static func content(for error: any Error, at url: URL?) -> PreviewContent? {
+        switch error {
+        case ArchiveError.passwordRequired, ArchiveError.wrongPassword:
+            .passwordProtected(url.flatMap { Archive.detectFormat(at: $0) })
+        case ArchiveError.unsupportedEncryption(let format):
+            .passwordProtected(format)
+        case let error as ArchiveVolumeError:
+            .volumePart(openedPart: error.openedPart)
+        case let error as ArchiveNestingError where error.isPreviewBudget:
+            .tooLarge
+        case let error as ArchiveSpaceError:
+            .notEnoughSpace(shortfall: error.previewShortfall)
+        default:
+            nil
         }
     }
 

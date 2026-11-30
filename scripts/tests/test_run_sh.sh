@@ -63,12 +63,15 @@ test_run_sh_all_with_names_is_an_error() {
 }
 
 test_run_sh_cleanup_unregisters_both_app_names() {
-  # run.sh's exit cleanup unregisters Lutik.app and the pre-rename Kernir.app under build/ (run.sh:85).
+  # run.sh's exit cleanup unregisters every .app/.appex under build/: Lutik.app, the pre-rename Kernir.app, and
+  # bundles nested in them (Sparkle's Updater.app, PlugIns/*.appex).
   # Runs a COPY of run.sh in a temp tree with one trivial test and a fake lsregister (LSREGISTER seam).
   local d; d=$(mktemp -d)
   # shellcheck disable=SC2064
   trap "rm -rf '$d'; trap - RETURN" RETURN
-  mkdir -p "$d/scripts/tests" "$d/build/x/Lutik.app" "$d/build/y/Kernir.app" "$d/build/z/Other.app"
+  mkdir -p "$d/scripts/tests" "$d/build/x/Lutik.app" "$d/build/y/Kernir.app" "$d/build/z/Other.app" \
+    "$d/build/x/Lutik.app/Contents/Frameworks/Sparkle.framework/Versions/B/Updater.app" \
+    "$d/build/x/Lutik.app/Contents/PlugIns/Ext.appex"
   cp "$REPO_ROOT/scripts/tests/run.sh" "$d/scripts/tests/run.sh"
   printf 'test_noop() { true; }\n' > "$d/scripts/tests/test_noop.sh"
   printf '#!/bin/bash\nprintf "%%s\\n" "$*" >> "%s"\n' "$d/log" > "$d/lsregister"
@@ -78,6 +81,9 @@ test_run_sh_cleanup_unregisters_both_app_names() {
   local real; real=$(cd "$d" && pwd)
   grep -qxF -- "-u $real/build/x/Lutik.app" "$d/log" || { cat "$d/log" >&2; return 1; }
   grep -qxF -- "-u $real/build/y/Kernir.app" "$d/log" || { cat "$d/log" >&2; return 1; }
-  [ "$(wc -l < "$d/log" | tr -d ' ')" -eq 2 ] || { cat "$d/log" >&2; return 1; }
+  grep -qxF -- "-u $real/build/z/Other.app" "$d/log" || { cat "$d/log" >&2; return 1; }
+  grep -qxF -- "-u $real/build/x/Lutik.app/Contents/Frameworks/Sparkle.framework/Versions/B/Updater.app" "$d/log" || { cat "$d/log" >&2; return 1; }
+  grep -qxF -- "-u $real/build/x/Lutik.app/Contents/PlugIns/Ext.appex" "$d/log" || { cat "$d/log" >&2; return 1; }
+  [ "$(wc -l < "$d/log" | tr -d ' ')" -eq 5 ] || { cat "$d/log" >&2; return 1; }
   [ ! -e "$d/build" ]
 }

@@ -87,7 +87,7 @@ final class ArchiveWindowController: NSWindowController, NSMenuItemValidation, N
     /// rather than `document`, and the delegate set before the SwiftUI content.
     func windowWillReturnUndoManager(_ window: NSWindow) -> UndoManager? {
         let editingComment = state.isInfoPopoverOnScreen && state.model?.canEditComment == true
-        if state.progress != nil || editingComment { return gatedUndoManager }
+        if state.isBusy || editingComment { return gatedUndoManager }
         return state.renamingPath != nil ? actions.renameUndoManager : archiveDocument?.undoManager
     }
 
@@ -278,6 +278,11 @@ final class ArchiveWindowController: NSWindowController, NSMenuItemValidation, N
         actions.toggleInfo()
     }
 
+    /// File > Test Archive.
+    @objc func testArchive(_ sender: Any?) {
+        actions.testArchive()
+    }
+
     /// Edit > Find: the toolbar's search field (SwiftUI's `.searchable`).
     @objc func performFind(_ sender: Any?) {
         let search = window?.toolbar?.items.lazy.compactMap { $0 as? NSSearchToolbarItem }.first
@@ -315,6 +320,8 @@ final class ArchiveWindowController: NSWindowController, NSMenuItemValidation, N
             return actions.canOpenSelection
         case #selector(toggleQuickLook(_:)):
             return actions.canToggleQuickLook
+        case #selector(testArchive(_:)):
+            return actions.canTestArchive
         default:
             return true
         }

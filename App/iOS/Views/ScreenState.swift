@@ -32,7 +32,7 @@ struct PendingReplacement {
     var conflicts: [String]
     /// A move's items (`ScreenState.move(_:into:)`), moving into `directory`, instead of `urls`.
     var moving: [String] = []
-    /// The cut pasted (`ScreenState.paste(into:)`) when `moving` came from one: cleared once Replace moved them.
+    /// The cut pasted (`ScreenState.paste(_:into:)`) when `moving` came from one: cleared once Replace moved them.
     var pastedCut: PastedCut?
 
     /// "Replace “name”?", or "Replace 3 objects?".
@@ -65,6 +65,9 @@ struct PendingExtraction {
     var index = 0
     /// Answers so far, keyed by conflict path.
     var resolutions: [String: ExtractionConflictResolution] = [:]
+    /// Asked again once every question is answered: a message means nothing is extracted and an alert says it
+    /// (`ScreenState.extract(_:to:unless:)`).
+    var refusal: (@MainActor () -> String?)?
 
     var current: String { conflicts[index] }
 
@@ -235,6 +238,8 @@ final class ScreenState {
     /// The hand-off scheduled by the last answer or `extractionAlertDidGo`: its wait, then the next
     /// question or the extraction. Tests await it.
     var nextQuestion: Task<Void, Never>? { extractionQuestions.next }
+    /// Test Archive's result or password sheet, and a test waiting for it to go (ScreenState+Test.swift).
+    var archiveTest = ArchiveTestFlow()
     /// Extract Here's Files picker or question while one is up (ScreenState+ExtractHere.swift).
     var extractHereRequest: ExtractHereRequest?
     /// How long an answered Extract Here question's picker waits once its alert has gone
@@ -279,6 +284,17 @@ final class ScreenState {
     var saveAsCopyRequest: SaveAsCopyRequest?
     /// Set by Save: "Remove Mac metadata?" waits for the answer (`MacMetadataSaveQuestion`).
     var macMetadataQuestion = false
+    /// Set by Save: "Test “x” before replacing it?" waits for the answer (ScreenState+TestBeforeReplace.swift).
+    var testBeforeReplaceQuestion = false
+    /// Save's test of the original is running (ScreenState+TestBeforeReplace.swift): another Save does nothing
+    /// meanwhile, as it would write untested and cancel this test (`saveDidStart`).
+    var isTestingBeforeSave = false
+    /// An explicit Save (`save()`, or Test and Save answered) runs: set from before its test until its save
+    /// returns, so Save stays disabled between the test's end and UIDocument's save starting (`isSaving`
+    /// waits for `save(to:)`'s main-queue hop), when a second Save would test again or ask again.
+    var isSavePending = false
+    /// Where "test before replacing the original" is read and Always Test stored. Tests use their own suite.
+    @ObservationIgnored var testBeforeReplaceDefaults: UserDefaults = .standard
     /// The copy Save As Copy wrote, waiting for the file mover to put it where the user chooses.
     private(set) var movingCopy: URL?
     /// Save on the options sheet: the copy is written once the sheet has gone.
@@ -296,6 +312,27 @@ final class ScreenState {
     @ObservationIgnored var openFolder: (@MainActor (String) -> Void)?
     /// Set by the document view controller: closes the document and returns to the browser.
     @ObservationIgnored var closeDocument: (@MainActor () -> Void)?
+    /// Set by the document view controller: presents the nested archive (#6) whose own copy is at the
+    /// URL (`NestedArchiveCopy`), which it then owns. Unset, the copy is removed instead.
+    @ObservationIgnored var openNestedArchive: (@MainActor (URL) -> Void)?
+    /// Set by the document view controller where windows are offered (`NestedArchiveWindow`): opens
+    /// the nested archive whose own copy is at the URL in a new window, which then owns the copy.
+    @ObservationIgnored var openNestedArchiveInNewWindow: (@MainActor (URL) -> Void)?
+    /// Where `openNested` puts nested archives' copies: the temporary directory. Tests use a folder of their own.
+    @ObservationIgnored var nestedCopyDirectory = FileManager.default.temporaryDirectory
+    /// A nested archive's Done found unsaved edits: the alert "Save…" / "Don't Save" / "Cancel" is up
+    /// (`requestDone`).
+    var isDoneAlertShown = false
+    /// "Save…" in Done's alert: once the copy is saved, the nested archive closes (`copyMoveDidFinish`).
+    @ObservationIgnored var closesAfterCopySave = false
+    /// Set by the document view controller: a nested archive's Done ended without closing it (the
+    /// alert's Cancel, or "Save…" cancelled or failed), so what waited for its close is dropped.
+    @ObservationIgnored var doneDidCancel: (@MainActor () -> Void)?
+    /// The model's edits the last copy saved: a nested archive is clean while its edits are still
+    /// these (`hasUnsavedEdits`). nil until a copy is saved.
+    var savedCopyChanges: ArchiveChangeSet?
+    /// The model's edits when the copy waiting for the file mover was written; saved once it is moved.
+    @ObservationIgnored var movingCopyChanges: ArchiveChangeSet?
 
     /// The undo manager's `canUndo` / `canRedo`, kept current from its notifications.
     private var undoManagerCanUndo = false
@@ -586,18 +623,20 @@ final class ScreenState {
 
     /// Removes items (undoable). Selection mode ends when the deletion empties the selection. Refused, nothing
     /// removed, when it would drop items moved out of a deleted folder (`MoveProblem.holdsMovedOutItems`): said so.
-    func delete(_ paths: Set<String>) {
-        guard allowsEditing, let model, !paths.isEmpty else { return }
+    /// Returns whether the items were removed.
+    @discardableResult func delete(_ paths: Set<String>) -> Bool {
+        guard allowsEditing, let model, !paths.isEmpty else { return false }
         if let problem = model.remove(paths) {
             alert = AlertContent(title: String(localized: "Couldn't delete \(paths.count) items",
                                                comment: "Alert title when deleting items from the archive is refused; the reason is shown below it. %lld = number of items. In languages whose “one” form also covers 21, 31…, it must keep %lld."),
                                  message: MovePlanning.message(for: problem))
-            return
+            return false
         }
         dropSharesOfRemovedRows()
         let hadSelection = !selection.isEmpty
         selection = selection.filter { model.item(at: $0) != nil }
         if isSelecting, hadSelection, selection.isEmpty { isSelecting = false }
+        return true
     }
 
     /// What the toolbar's Delete removes: the selection while selecting.
@@ -727,7 +766,7 @@ final class ScreenState {
         do {
             let url = try await perform(String(localized: "Preparing “\(item.name)”…"),
                                         showingAfter: preparingSheetDelay) { _ in
-                try await model.localFileURL(for: path)
+                try await model.localFileURL(for: path, purpose: Self.previewPurpose)
             }
             // A save started meanwhile replaces the reader, and its temporary files with it. Text Encoding
             // reading the archive again replaces the reader too, and may have renamed the item.
@@ -738,6 +777,13 @@ final class ScreenState {
             report(error, title: String(localized: "Couldn't preview “\(item.name)”"))
         }
     }
+
+    /// What a preview's file is extracted as: Quick Look's own Share hands the file it shows to other apps,
+    /// which may move or change it, so a pending addition comes as a swept clone (`.handOver`), never its
+    /// staged copy (what the save puts in). Edits are unaffected: Quick Look hands them back as a copy of its
+    /// own (`FilePreview`'s `.createCopy`, `savePreviewEdit`), never through the file it was given. A pending
+    /// addition that is a symlink fails its preview with `ExportedLinksError`, as Share, drag-out and Copy do.
+    nonisolated static let previewPurpose: ArchiveModel.LocalFilePurpose = .handOver
 
     /// The files the preview up now swipes through: `listing`'s, its folder level's rows as shown
     /// (`PreviewQueue`). Each file swiped to is extracted as `preview` does, without the progress
@@ -754,9 +800,37 @@ final class ScreenState {
                       self.model === model else { throw CancellationError() }
             }
             try check()
-            let url = try await model.localFileURL(for: path)
+            let url = try await model.localFileURL(for: path, purpose: Self.previewPurpose)
             try check()
             return url
+        }
+    }
+
+    /// An edit made in the preview (Markup, trim) to the file at `path`, `edited` being Quick Look's
+    /// edited copy, handed back now (Markup's Done): what puts it in, run later (after the edits before
+    /// it). It goes only into the model open now, never into one that replaced it meanwhile (read again
+    /// after a change elsewhere): one undo step "Update “name”" (`ArchiveModel.updateFromPreview`), which
+    /// marks the document edited; it saves as any edit does. That returns the item's file from then on, as
+    /// `preview` extracts it (`previewPurpose`): a swept clone of the edit, never the pending file the save
+    /// puts in, which Quick Look's Share would hand to other apps. When the clone can't be made, the edit in
+    /// all the same, it returns the pending file itself (`updateFromPreview`'s snapshot), so the page still
+    /// shows the edit. nil when nothing went in: edits not allowed then (`allowsEditing`), or a save or another
+    /// model came first; nil too once the document has closed or another model took over while it went in
+    /// (its page goes, or no longer shows that model): no clone is made then, which the close
+    /// (`ArchiveModel.removeTemporaryFiles()`) would never remove.
+    func savePreviewEdit(_ path: String, edited: URL) -> @MainActor () async -> URL? {
+        let model = model
+        return { [weak self, weak model] in
+            guard let self, self.allowsEditing, let model, self.model === model else { return nil }
+            let applied = await model.updateFromPreview(path, edited: edited) { [weak self] in
+                guard let self else { return false }
+                return self.allowsEditing && self.model === model
+            }
+            guard let applied else { return nil }
+            guard !model.isRetired, self.model === model, !self.document.documentState.contains(.closed) else {
+                return nil
+            }
+            return (try? await model.localFileURL(for: path, purpose: Self.previewPurpose)) ?? applied
         }
     }
 
@@ -781,9 +855,14 @@ final class ScreenState {
     /// about each (Keep Both / Replace / Stop) and nothing is written until all are answered.
     /// While the questions are open, between two of them too, another Extract is ignored: its buttons
     /// are off then (`allowsPresenting`), so only a stray call gets here. The open questions and their
-    /// answers stay.
-    func extract(_ paths: [String]?, to folder: URL) async {
+    /// answers stay. `refusal`, when given (Extract Undamaged Items…: the archive is no longer as tested, or busy),
+    /// is asked now and once the questions are answered: a message means nothing is extracted and an alert says it.
+    func extract(_ paths: [String]?, to folder: URL, unless refusal: (@MainActor () -> String?)? = nil) async {
         guard let model, paths?.isEmpty != true, pendingExtraction == nil else { return }
+        if let message = refusal?() {
+            alert = AlertContent(title: extractionFailureTitle(paths), message: message)
+            return
+        }
         let (scan, folderName) = withAccess(to: folder) {
             (model.extractionConflictScan(paths, in: folder),
              (try? folder.resourceValues(forKeys: [.localizedNameKey]))?.localizedName ?? folder.lastPathComponent)
@@ -792,7 +871,7 @@ final class ScreenState {
             await extract(paths, to: folder, resolutions: [:])
         } else {
             let pending = PendingExtraction(paths: paths, folder: folder, folderName: folderName,
-                                            scan: scan)
+                                            scan: scan, refusal: refusal)
             extractionQuestions.start(pending) { [weak self] in await self?.finishExtraction($0) }
         }
     }
@@ -828,6 +907,10 @@ final class ScreenState {
             alert = AlertContent(title: extractionFailureTitle(pending.paths), message: busyMessage)
             return
         }
+        if let message = pending.refusal?() {
+            alert = AlertContent(title: extractionFailureTitle(pending.paths), message: message)
+            return
+        }
         Self.extractionLogger.info("extract: \(pending.conflicts.count) conflicts answered")
         await extract(pending.paths, to: pending.folder, resolutions: pending.resolutions)
     }
@@ -839,10 +922,23 @@ final class ScreenState {
 
     /// Stop, or the document closing: the open questions go, and a next question or an extraction
     /// still waiting for the alert to go never comes. An extraction already under its progress sheet
-    /// is that sheet's to cancel.
+    /// is that sheet's to cancel (`cancelRunningOperation`).
     func cancelExtraction() {
         if pendingExtraction != nil { Self.extractionLogger.info("extraction cancelled") }
         extractionQuestions.cancel()
+    }
+
+    /// The window is going (`ArchiveDocumentViewController.cancelWorkForDisconnect`): the operation under
+    /// the progress sheet is cancelled as the sheet's Cancel would. Every kind with that Cancel (Extract,
+    /// Extract Here, a preview or share, Copy, adding files, Save a Copy, a nested open, Text Encoding's
+    /// reopen) already ends cleanly on it: Save a Copy writes into a scratch folder that goes on failure,
+    /// never over the document. One whose sheet hasn't come up yet (`preparingSheetDelay`) is cancelled too
+    /// (`operationCancels`): a nested open would open a child on the dead window, a drop add to the closed document.
+    /// One already over, or that ignores the cancel, still ends with `CancellationError` (`droppedOperations`).
+    func cancelRunningOperation() {
+        droppedOperations.formUnion(operationCancels.keys)
+        for cancel in operationCancels.values { cancel() }
+        progress?.cancel?()
     }
 
     /// Extracts under the progress sheet with the user's answers. An item that appeared after the
@@ -972,11 +1068,27 @@ final class ScreenState {
     /// Operations running under `perform` now, their progress sheet up or not yet (a preview's or
     /// share's comes up only after `preparingSheetDelay`).
     private(set) var runningOperations = 0
+    /// The cancel of each operation running under `perform`, its sheet up or not (`cancelRunningOperation`).
+    @ObservationIgnored private var operationCancels: [UUID: @MainActor () -> Void] = [:]
+    /// The operations running under `perform` when the window went (`cancelRunningOperation`): each ends with
+    /// `CancellationError`, with a result (handed to `perform`'s `onDropped`) or a failure of its own.
+    @ObservationIgnored private var droppedOperations: Set<UUID> = []
+
+    #if DEBUG
+    /// Runs in `perform` once its operation is over (its result or failure known) and before the progress
+    /// sheet's minimum time: a test drops the operation there (`cancelRunningOperation`), at a known point.
+    /// This state's own, so parallel tests never reach each other's. For tests.
+    @ObservationIgnored var operationFinished: (@MainActor () -> Void)?
+    #endif
 
     /// Runs `operation` under the progress sheet, whose Cancel cancels it. With a delay, the
-    /// sheet comes up only if the operation is still running by then.
+    /// sheet comes up only if the operation is still running by then. The window going
+    /// (`cancelRunningOperation`) ends it with `CancellationError` even once `operation` is over, if it
+    /// ignores the cancel, or if it failed (its own error is never thrown then); a result goes to `onDropped`
+    /// (a nested open's copy, a Copy's export folder, is removed there).
     func perform<T: Sendable>(
         _ title: String, showingAfter delay: Duration = .zero,
+        onDropped: (@MainActor (T) -> Void)? = nil,
         _ operation: @escaping @MainActor @Sendable (ArchiveProgressHandler?) async throws -> T
     ) async throws -> T {
         runningOperations += 1
@@ -989,6 +1101,11 @@ final class ScreenState {
             }
         }
         let task = Task { @MainActor in try await operation(handler) }
+        operationCancels[id] = { task.cancel() }
+        defer {
+            operationCancels[id] = nil
+            droppedOperations.remove(id)
+        }
         let sheet = OperationProgress(title: title, cancel: { task.cancel() }, id: id)
         // When the sheet came up, if it did.
         var shownAt: ContinuousClock.Instant?
@@ -1015,12 +1132,20 @@ final class ScreenState {
         } catch {
             result = .failure(error)
         }
+        #if DEBUG
+        operationFinished?()
+        #endif
         showing?.cancel()
         if let shown = await showing?.value { shownAt = shown }
         if let shownAt, progress?.id == id {
             await Self.sleep(until: shownAt + Self.minimumSheetTime)
         }
         if progress?.id == id { progress = nil }
+        // Dropped: never its real error either, which would be alerted on the dead window.
+        if droppedOperations.contains(id) {
+            if case .success(let value) = result { onDropped?(value) }
+            throw CancellationError()
+        }
         return try result.get()
     }
 
@@ -1037,6 +1162,9 @@ final class ScreenState {
         case share(ShareRequest)
         /// The file mover, for a copy Save As Copy wrote.
         case move(URL)
+        /// A nested archive's own copy (#6), handed to `openNestedArchive`, or with `newWindow` to
+        /// `openNestedArchiveInNewWindow`.
+        case openNested(URL, newWindow: Bool)
     }
 
     /// Brings up a preview or share sheet now, or, while the progress sheet is on screen, once it
@@ -1044,6 +1172,8 @@ final class ScreenState {
     /// going away, and SwiftUI then leaves it stuck or never shows it.
     private func present(_ presentation: Presentation) {
         if isProgressSheetShown {
+            // A nested archive's copy that will now never be presented goes.
+            if case .openNested(let url, _) = pendingPresentation { NestedArchiveCopy.remove(url) }
             pendingPresentation = presentation
         } else {
             show(presentation)
@@ -1059,7 +1189,21 @@ final class ScreenState {
             shareRequest = request
         case .move(let url):
             movingCopy = url
+        case .openNested(let url, let newWindow):
+            // No one to present it (or the document has closed meanwhile): the copy goes.
+            if let open = newWindow ? openNestedArchiveInNewWindow : openNestedArchive,
+               !document.documentState.contains(.closed) {
+                open(url)
+            } else {
+                NestedArchiveCopy.remove(url)
+            }
         }
+    }
+
+    /// Presents the nested archive whose copy is at `url` now, or once the progress sheet has gone
+    /// (`present`); `newWindow`: in a new window. Its copy is removed if it is dropped instead.
+    func presentNestedArchive(_ url: URL, newWindow: Bool = false) {
+        present(.openNested(url, newWindow: newWindow))
     }
 
     /// The progress sheet has started coming up (`FolderScreen`). Its operation already over (it
@@ -1124,12 +1268,18 @@ final class ScreenState {
 
     /// A save has started: it replaces the archive and the reader whose temporary files a
     /// preview shows, so the preview and the share sheet go and don't come back afterwards.
-    /// Its progress sheet is asked for: the last one's going is no longer waited for.
+    /// Its progress sheet is asked for: the last one's going is no longer waited for. Test Archive,
+    /// reading the file the save may replace, ends quietly (Save, ⌘S, or the window going to the background),
+    /// and its result sheet goes.
     private func saveDidStart() {
         cancelProgressSheetFallback()
+        cancelArchiveTestForSave()
         saveStarts += 1
-        // A written copy is a file of its own; it still goes to the file mover.
-        if case .move = pendingPresentation {} else { pendingPresentation = nil }
+        // A written copy is a file of its own; it still goes to the file mover. So is a nested archive's copy.
+        switch pendingPresentation {
+        case .move, .openNested: break
+        default: pendingPresentation = nil
+        }
         previewURL = nil
         shareRequest = nil
     }
@@ -1170,11 +1320,37 @@ final class ScreenState {
 
     /// Save (the bar button and ⌘S) has something to write and isn't writing already. Never during
     /// Text Encoding's reopen: it starts only without changes, and edits are off until it ends.
-    var canSaveNow: Bool { hasChanges && !isSaving }
+    /// A nested archive's copy (#6): only while it has edits no saved copy holds, and a copy can be saved now.
+    /// In place: also not while a test reads the archive or "Test “x” before replacing it?" is up (`isSaveEnabled`).
+    var canSaveNow: Bool {
+        isNestedCopy ? hasUnsavedEdits && canSaveAsCopy : hasChanges && isSaveEnabled
+    }
+
+    /// Save (the bar button, ⌘S) can be tapped: not while saving or a Save is pending (`isSavePending`), nor
+    /// while a test reads the archive (Save's own test of the original, or Test Archive's, which a save would
+    /// cancel), nor while "Test “x” before replacing it?" waits for its answer.
+    var isSaveEnabled: Bool {
+        !isSaving && !isSavePending && !isTestingBeforeSave && archiveTest.task == nil && !testBeforeReplaceQuestion
+    }
 
     /// The Save button: writes pending edits in place, or first asks about the archive's Mac metadata.
+    /// A nested archive's copy (#6) is never saved in place: Save is Save As Copy, as on the Mac.
+    /// Over the original it tests it first as the setting says (`testBeforeReplacingOriginal`): Always Test
+    /// covers these explicit saves only. UIKit's background save (`ArchiveDocument.saveForBackground`) can't
+    /// wait for a test: it writes untested, and cancels a test running.
+    /// A second Save while that test runs (a double tap) does nothing: it would save untested. In place, Save
+    /// does nothing whenever its button is disabled (`isSaveEnabled`), not only when the UI asks.
     func save() async {
-        guard !isSaving else { return }
+        guard !isSaving, !isSavePending, !isTestingBeforeSave else { return }
+        if isNestedCopy {
+            beginSaveAsCopy()
+            return
+        }
+        guard isSaveEnabled else { return }
+        isSavePending = true
+        defer { isSavePending = false }
+        // Over the original: asks or tests it first, as the setting says.
+        guard await testBeforeReplacingOriginal() else { return }
         await saveOrAskAboutMacMetadata()
     }
 
@@ -1196,6 +1372,7 @@ final class ScreenState {
     /// Cancel on the options sheet.
     func cancelSaveAsCopy() {
         confirmedCopy = nil
+        dropCloseAfterCopySave()
         saveAsCopyRequest = nil
     }
 
@@ -1214,9 +1391,14 @@ final class ScreenState {
     func saveOptionsSheetDidDismiss() async {
         guard let settings = confirmedCopy else { return }
         confirmedCopy = nil
+        // What the copy holds: a nested archive is clean while its edits are still these, once it is moved.
+        let changes = model?.changes
         do {
-            present(.move(try await saveAsCopy(settings)))
+            let url = try await saveAsCopy(settings)
+            movingCopyChanges = changes
+            present(.move(url))
         } catch {
+            dropCloseAfterCopySave()
             report(error, title: String(localized: "Couldn't save a copy of “\(name)”"))
         }
     }
@@ -1250,15 +1432,27 @@ final class ScreenState {
                                  comment: "Default file name of a copy made with Save As Copy, without the extension (the app appends it). %@ = the original archive's name without its extension. Must stay a valid file name: no slashes or colons.") + "." + format.fileExtension
     }
 
-    /// The file mover has finished (moved, cancelled or failed): the temporary copy goes. A failure
-    /// other than a cancellation is shown.
-    func copyMoveDidFinish(error: (any Error)? = nil) {
+    /// The file mover has finished (`moved`, or cancelled or failed): the temporary copy goes. A failure
+    /// other than a cancellation is shown. A moved copy holds the edits it was written with: a nested
+    /// archive (#6) counts as saved for them (`hasUnsavedEdits`), and "Save…" in Done's alert then closes it.
+    func copyMoveDidFinish(moved: Bool = false, error: (any Error)? = nil) {
         guard let url = movingCopy else { return }
         movingCopy = nil
+        let changes = movingCopyChanges
+        movingCopyChanges = nil
+        let closes = closesAfterCopySave
+        closesAfterCopySave = false
         try? FileManager.default.removeItem(at: url.deletingLastPathComponent())
         if let error, (error as? CocoaError)?.code != .userCancelled {
             report(error, title: String(localized: "Couldn't save a copy of “\(name)”"))
         }
+        guard moved, error == nil else {
+            if closes { doneDidCancel?() }
+            return
+        }
+        savedCopyChanges = changes
+        guard closes else { return }
+        if isNestedCopy, !hasUnsavedEdits { closeDocument?() } else { doneDidCancel?() }
     }
 
     /// The operation `ProgressSheet` shows: a save, or another task's `progress`.
@@ -1273,6 +1467,17 @@ final class ScreenState {
 
     /// The Info sheet is up: the bar's Info, File > Get Info (⌘I).
     private(set) var isShowingInfo = false
+
+    /// How many times this window has gone to the background (`windowDidEnterBackground`). The Info sheet
+    /// watches it to stop its checksum: a suspended app would hold the hash's file coordination. Counted from
+    /// the window's scene delegate, as this app's UIKit lifecycle doesn't reliably bring SwiftUI's `scenePhase`
+    /// to a sheet in a hosting controller.
+    private(set) var backgroundings = 0
+
+    /// The window went to the background (`SceneDelegate.sceneDidEnterBackground`).
+    func windowDidEnterBackground() {
+        backgroundings &+= 1
+    }
 
     /// Info can open: the archive is listed, no save writes it nor Text Encoding reads it again (`isBusy`), Extract's
     /// conflict questions aren't open (`allowsPresenting`), and no operation runs whose progress sheet would come
@@ -1424,8 +1629,9 @@ final class ScreenState {
     }
 
     /// `remember` saves the password in the Keychain once it opens the archive.
+    /// Never for a nested archive's copy (#6): its URL is temporary (`offersRememberPassword`).
     func unlock(password: String, remember: Bool) async {
-        await document.unlock(password: password, remember: remember)
+        await document.unlock(password: password, remember: remember && offersRememberPassword)
         if case .locked(let error?) = session.phase, !error.isEmpty {
             wrongPasswordCount += 1
         } else {
@@ -1488,7 +1694,7 @@ final class ScreenState {
     /// while the progress sheet is asked for or still going away (`canShowAlert`).
     var canShowRename: Bool {
         renameRequest != nil && presentedAlert == nil && pendingReplacement == nil && !macMetadataQuestion
-            && isProgressSheetGone
+            && !testBeforeReplaceQuestion && isProgressSheetGone
     }
 
     /// Extract Here's question (`extractHereAlert`) can be up: as for the conflict question, not while
@@ -1496,7 +1702,17 @@ final class ScreenState {
     /// asks it while its sheet still goes away; published then, the alert would be dropped and, its
     /// condition staying true, never retried.
     var canShowExtractHereAlert: Bool {
-        extractHereAlert != nil && presentedAlert == nil && !macMetadataQuestion && isProgressSheetGone
+        extractHereAlert != nil && presentedAlert == nil && !macMetadataQuestion && !testBeforeReplaceQuestion
+            && isProgressSheetGone
+    }
+
+    /// Save's "Remove Mac metadata?" can be up: as for `presentedAlert`, not while the progress sheet is asked
+    /// for or still going away (a test of the original may have just ended under it).
+    var canShowMacMetadataQuestion: Bool { macMetadataQuestion && presentedAlert == nil && isProgressSheetGone }
+
+    /// Save's "Test “x” before replacing it?" can be up, as `canShowMacMetadataQuestion`.
+    var canShowTestBeforeReplaceQuestion: Bool {
+        testBeforeReplaceQuestion && presentedAlert == nil && isProgressSheetGone
     }
 
     /// No progress sheet is asked for (`activeProgress`) or still going away (`isProgressSheetShown`).

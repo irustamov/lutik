@@ -57,6 +57,8 @@ final class ArchiveDocument: UIDocument, @unchecked Sendable {
         var grantedFolder: URL?
         /// The "Exclude Mac metadata" default a plain save follows (`plainSaveDefaultExcludesMacMetadata`).
         var plainSaveDefaultExcludesMacMetadata = ArchiveSaveSettings.excludesMacMetadataByDefault
+        /// A nested archive's own copy (`isNestedCopy`): never saved in place.
+        var isNestedCopy = false
     }
 
     private static let logger = Logger(subsystem: "com.kernir.app", category: "document")
@@ -68,8 +70,9 @@ final class ArchiveDocument: UIDocument, @unchecked Sendable {
     let scratch: StagingArea
     /// This document's engine (`ArchiveDocument.engine` when it was created).
     let engine: DocumentEngine
-    /// Where remembered passwords live; tests pass a service of their own.
-    private let keychainService: String
+    /// Where remembered passwords live; tests pass a service of their own. Test Archive's password prompt
+    /// remembers there too.
+    let keychainService: String
     /// Where the answers to "Remove Mac metadata?" are remembered per file; tests pass a store of their own.
     private let macMetadataChoices: MacMetadataChoiceStore
     private let state = OSAllocatedUnfairLock(initialState: State())
@@ -87,6 +90,17 @@ final class ArchiveDocument: UIDocument, @unchecked Sendable {
     /// Saves refused before UIKit's save, so before `contents(forType:)` (`save(to:for:completionHandler:)`).
     /// Tests read it.
     var refusedSaves: Int { state.withLock { $0.refusedSaves } }
+
+    /// A nested archive (#6) opened from its own copy (`NestedArchiveCopy`), set before the document
+    /// opens. Like the Mac's untitled copy: Save writes a copy elsewhere (`ScreenState.save`), and every
+    /// in-place save (autosave, close, backgrounding, the Save button's `commitSave`) is refused silently
+    /// (`save(to:for:completionHandler:)`), so a temporary file is never written and the edits stay
+    /// pending. Its password is never remembered (`unlock(password:remember:)`): the copy's URL is
+    /// temporary.
+    var isNestedCopy: Bool {
+        get { state.withLock { $0.isNestedCopy } }
+        set { state.withLock { $0.isNestedCopy = newValue } }
+    }
 
     override convenience init(fileURL url: URL) {
         self.init(fileURL: url, keychainService: KeychainPasswordStore.service)
@@ -223,7 +237,7 @@ final class ArchiveDocument: UIDocument, @unchecked Sendable {
         } catch {
             outcome = Self.outcome(for: error)
         }
-        if remember, case .opened = outcome {
+        if remember, !isNestedCopy, case .opened = outcome {
             KeychainPasswordStore.save(password, for: fileURL, service: keychainService)
         }
         Self.apply(outcome, to: session, undoManager: undoManager, state: state, url: fileURL)
@@ -453,11 +467,27 @@ final class ArchiveDocument: UIDocument, @unchecked Sendable {
         return { Task { @MainActor in end() } }
     }
 
+    /// Don't Save: the edits are dropped as unsaved changes, so the close that follows saves nothing.
+    /// The model keeps them until the document closes.
+    @MainActor func discardChanges() {
+        updateChangeCount(.cleared)
+    }
+
+    /// Don't Save on a nested archive's Done (#6): `discardChanges`, then close. Never writes, never asks.
+    @MainActor func closeDiscardingChanges(completionHandler: (@Sendable (Bool) -> Void)? = nil) {
+        discardChanges()
+        close(completionHandler: completionHandler)
+    }
+
+    /// Once closed, its temporary files go: the staged additions, the copies extracted for sharing, and the
+    /// model's `Kernir-<UUID>` folders (`ArchiveModel.removeTemporaryFiles()`: previews and swipes of a pending
+    /// addition, a Markup page's clone, drag-outs), as the Mac's close does.
     override func close(completionHandler: (@Sendable (Bool) -> Void)? = nil) {
         state.withLock {
             $0.saveGate += 1
             $0.isClosing = true
         }
+        let session = session
         super.close { ok in
             self.state.withLock {
                 $0.saveGate -= 1
@@ -465,8 +495,21 @@ final class ArchiveDocument: UIDocument, @unchecked Sendable {
             }
             self.staging.remove()
             self.scratch.remove()
+            Self.removeTemporaryFiles(of: session)
             self.releaseGrant()
             completionHandler?(ok)
+        }
+    }
+
+    /// The session's model's `Kernir-<UUID>` folders, on main: at once when the close's completion runs there
+    /// (it does for a close called on main), else on main's next turn.
+    private static func removeTemporaryFiles(of session: DocumentSession) {
+        if Thread.isMainThread {
+            MainActor.assumeIsolated { session.model?.removeTemporaryFiles() }
+        } else {
+            DispatchQueue.main.async {
+                MainActor.assumeIsolated { session.model?.removeTemporaryFiles() }
+            }
         }
     }
 
@@ -513,6 +556,8 @@ final class ArchiveDocument: UIDocument, @unchecked Sendable {
     /// saved archive's reopen drops the comment edit (logged); with no other edit they are refused, as the Save
     /// button's, and write nothing.
     private func saveInput() -> SaveInput {
+        // A nested archive's copy is never written in place (`isNestedCopy`).
+        if state.withLock({ $0.isNestedCopy }) { return .refused(CocoaError(.fileWriteNoPermission)) }
         guard let snapshot = state.withLock({ $0.snapshot }) else { return .refused(CocoaError(.fileWriteUnknown)) }
         if (snapshot.reader?.volumeURLs.count ?? 1) > 1 { return .refused(ArchiveVolumeError.saveInPlaceError) }
         guard let problem = snapshot.commentProblem else { return .write(snapshot, droppedComment: nil) }
@@ -566,6 +611,13 @@ final class ArchiveDocument: UIDocument, @unchecked Sendable {
     /// isn't called for it. Nothing in App/iOS reads either; the user sees `saveError`, as on a failed write.
     override func save(to url: URL, for saveOperation: UIDocument.SaveOperation,
                        completionHandler: (@Sendable (Bool) -> Void)? = nil) {
+        // A nested archive's copy is never written in place (`isNestedCopy`): refused before anything
+        // else, with no error, no progress and the edits kept, so the close that follows still closes.
+        if state.withLock({ $0.isNestedCopy }) {
+            state.withLock { $0.refusedSaves += 1 }
+            Task { @MainActor in completionHandler?(false) }
+            return
+        }
         state.withLock { $0.lastSaveError = nil }
         let session = session
         let engine = engine

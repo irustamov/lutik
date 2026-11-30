@@ -174,6 +174,10 @@ import KernirCore
         #expect(queue.failureAlert(at: 2) == nil, "stopped, not failed")
         #expect(queue.takeRefresh(at: 4))
         #expect(!queue.takeRefresh(at: 4), "once")
+        queue.restoreRefresh(at: 4)
+        #expect(queue.takeRefresh(at: 4), "a lost refresh is due again")
+        queue.restoreRefresh(at: 2)
+        #expect(!queue.needsRefresh(at: 2), "f2 isn't extracted: nothing to show")
 
         // Back at f3: f2's blank page is asked for again.
         queue.show(3)

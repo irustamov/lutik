@@ -32,6 +32,17 @@ final class BrowseUITests: XCTestCase {
         XCTAssertTrue(bar.buttons.element(boundBy: 0).isHittable, "back button")
     }
 
+    /// Each row is one Button identified by its path, inside a cell of the archive's list: what `row(_:)`,
+    /// `listedRows()` and the selection checks (`cells`, isSelected) rely on, on the SwiftUI and the UIKit list.
+    func testRowsAreButtonsInCells() {
+        let app = XCUIApplication()
+        app.launchOpening(fixture: "zip/deflate.zip")
+        app.waitForArchive(app.row("hello.txt"))
+        let list = app.collectionViews.firstMatch
+        XCTAssertTrue(list.cells.buttons["hello.txt"].exists, "hello.txt is no Button in a cell\n\(app.debugDescription)")
+        XCTAssertTrue(list.buttons["docs"].label.hasPrefix("docs"), list.buttons["docs"].label)
+    }
+
     func testSearchFiltersRows() {
         let app = XCUIApplication()
         app.launchOpening(fixture: "zip/deflate.zip")
@@ -44,6 +55,42 @@ final class BrowseUITests: XCTestCase {
         search.typeText("hello")
         XCTAssertTrue(app.row("hello.txt").waitForExistence(timeout: 5))
         XCTAssertTrue(app.row("empty.txt").waitForNonExistence(timeout: 5))
+    }
+
+    /// The search's results end above the keyboard: scrolled to the end, the last one is in view, not
+    /// behind the keyboard (the UIKit list doesn't inset for it; its level stops at the keyboard).
+    func testSearchResultsEndAboveTheKeyboard() throws {
+        let app = XCUIApplication()
+        app.launchOpening(fixture: "zip/many-entries.zip")
+        app.waitForArchive(app.row("d000"), timeout: 30)
+        let search = app.searchFields.firstMatch
+        XCTAssertTrue(search.waitForExistence(timeout: 5))
+        search.tap()
+        search.typeText("d0")
+        let keyboard = app.keyboards.firstMatch
+        try XCTSkipUnless(keyboard.waitForExistence(timeout: 5), "no software keyboard (a hardware one is attached)")
+        // Flicks above the keyboard: with it up, the list's own swipeUp (from the list's middle) scrolls
+        // nothing, with either list (seen on iPhone 17, iOS 27.2); a drag from higher up scrolls.
+        let list = app.collectionViews.firstMatch
+        func flickUp() {
+            list.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.45))
+                .press(forDuration: 0.05, thenDragTo: list.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.12)),
+                       withVelocity: .fast, thenHoldForDuration: 0)
+        }
+        let last = app.row("d099")
+        for _ in 0..<40 where !last.exists {
+            flickUp()
+        }
+        XCTAssertTrue(last.exists, "d099 never listed\n\(app.debugDescription)")
+        // To the end: the list's last cells load a little before they come into view.
+        flickUp()
+        flickUp()
+        // A fast flick leaves the list decelerating (or bouncing at the end): judge its resting place.
+        app.waitUntilSettled(last)
+        // The list's keyboardDismissMode is .none: its scrolling never puts the keyboard away.
+        XCTAssertTrue(keyboard.exists, "the list's scrolling put the keyboard away\n\(app.debugDescription)")
+        XCTAssertLessThanOrEqual(last.frame.maxY, keyboard.frame.minY + 1,
+                                 "d099 \(last.frame) ends behind the keyboard \(keyboard.frame)")
     }
 
     func testWrongPasswordReprompts() {

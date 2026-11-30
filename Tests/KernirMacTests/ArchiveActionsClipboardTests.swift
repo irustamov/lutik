@@ -1389,7 +1389,7 @@ import KernirCore
         #expect(urls.map(\.lastPathComponent) == ["README"])
         #expect(urls.allSatisfy { $0.deletingLastPathComponent().deletingLastPathComponent().standardizedFileURL
                     == parent.standardizedFileURL })
-        #expect(urls.allSatisfy(ArchiveActions.isOwnTemporaryFile))
+        #expect(urls.allSatisfy { ArchiveActions.isOwnTemporaryFile($0) })
 
         opened.state.selection = ["docs"]
         #expect(opened.step { opened.actions.paste() } == .add(into: "docs"))

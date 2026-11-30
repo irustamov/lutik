@@ -82,8 +82,10 @@ cleanup_build() {
   local app
   while IFS= read -r app; do
     [ -n "$app" ] && "$LSREGISTER" -u "$app" >/dev/null 2>&1 || true
-  # Lutik.app since the rename; Kernir.app in build folders from before it.
-  done < <(find "$REPO_ROOT/build" -type d \( -name 'Lutik.app' -o -name 'Kernir.app' \) 2>/dev/null)
+  # Same find as unregister_apps_under (scripts/lib/common.sh), inline: this file sources no libs. Every .app/.appex,
+  # nested ones included (Sparkle's Updater.app in KernirMacDirect builds, PlugIns/*.appex), since Launch Services
+  # registers those on their own; Lutik.app, and Kernir.app in build folders from before the rename.
+  done < <(find "$REPO_ROOT/build" -type d \( -name '*.app' -o -name '*.appex' \) 2>/dev/null)
   rm -rf "$REPO_ROOT/build"
 }
 export LSREGISTER

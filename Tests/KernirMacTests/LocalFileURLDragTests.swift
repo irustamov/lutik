@@ -52,25 +52,25 @@ private func checkDragDelivery(directoryEntries: Bool) async throws {
     defer { model.removeTemporaryFiles() }
 
     // File rows: top level and nested.
-    let readme = try await model.localFileURL(for: "readme.txt")
+    let readme = try await model.localFileURL(for: "readme.txt", purpose: .preview)
     #expect(readme.lastPathComponent == "readme.txt")
     #expect(contents(readme) == "readme body")
-    let deep = try await model.localFileURL(for: "docs/sub/deep.txt")
+    let deep = try await model.localFileURL(for: "docs/sub/deep.txt", purpose: .preview)
     #expect(deep.lastPathComponent == "deep.txt")
     #expect(contents(deep) == "deep body")
 
     // Folder rows: named for the folder, holding everything below it.
-    let docs = try await model.localFileURL(for: "docs")
+    let docs = try await model.localFileURL(for: "docs", purpose: .preview)
     #expect(docs.lastPathComponent == "docs")
     #expect(listing(docs) == ["notes.txt", "sub", "sub/deep.txt"])
     #expect(contents(docs.appendingPathComponent("notes.txt")) == "notes body")
     #expect(contents(docs.appendingPathComponent("sub/deep.txt")) == "deep body")
-    let sub = try await model.localFileURL(for: "docs/sub")
+    let sub = try await model.localFileURL(for: "docs/sub", purpose: .preview)
     #expect(sub.lastPathComponent == "sub")
     #expect(listing(sub) == ["deep.txt"])
 
     // Dragging the same folder again: a fresh copy, no collision with the first.
-    let again = try await model.localFileURL(for: "docs")
+    let again = try await model.localFileURL(for: "docs", purpose: .preview)
     #expect(again != docs)
     #expect(contents(again.appendingPathComponent("sub/deep.txt")) == "deep body")
 }

@@ -6,6 +6,12 @@
 # lists is declared in that bundle's UTImported/UTExported
 # TypeDeclarations or is a system type on a clean macOS / iOS (rar, lha and zst are not: the dev
 # Mac resolves them only because other apps declare them).
+# Sparkle (#9) ships only in the GitHub DMG build (KernirMacDirect): the App Store bundle must have
+# no Sparkle.framework anywhere (also inside an appex), no top-level SU* Info.plist key, no
+# mach-lookup temporary-exception entitlement on the app, and no Sparkle load command in the app
+# executable (or its .debug.dylib) per ${OTOOL:-otool} -L.
+# For Release archives only: the mach-lookup check rejects any mach-lookup exception, including the
+# testmanagerd one Xcode adds to Debug test builds, so run it on archived apps, not on Debug builds.
 # Usage: check-appstore-bundle.sh [--platform mac|ios] APP_PATH
 # Prints "FAIL: <bundle relative path>: <reason>" to stderr per finding, "OK: APP_PATH" on stdout
 # when clean. Exit 0 clean, 1 findings, 2 usage error.
@@ -204,6 +210,16 @@ check_bundle() {
     codesign -d --entitlements - --xml "$root" >"$ents" 2>/dev/null
     v="$(plist_get "$ents" 'com\.apple\.security\.app-sandbox')"
     [ "$v" = true ] || fail "$rel" "com.apple.security.app-sandbox is not true in the signature entitlements"
+    if [ -n "$(plist_get "$ents" 'com\.apple\.security\.temporary-exception\.mach-lookup\.global-name')" ]; then
+      fail "$rel" "com.apple.security.temporary-exception.mach-lookup.global-name is in the signature entitlements (Sparkle, GitHub DMG build only)"
+    fi
+  fi
+
+  if [ "$kind" = app ]; then
+    local su
+    while IFS= read -r su; do
+      [ -z "$su" ] || fail "$rel" "Info.plist has Sparkle key $su (GitHub DMG build only)"
+    done < <(plutil -p "$info" 2>/dev/null | sed -n 's/^  "\(SU[^"]*\)" => .*/\1/p')
   fi
 
   check_content_types "$info" "$rel" "$kind"
@@ -215,9 +231,24 @@ check_bundle() {
     fail "$rel" "executable '${exe}' not found"
     return
   fi
-  local needed="" sym cat nm_paths=("$exe_path")
+  local needed="" sym cat nm_paths=("$exe_path") bin
   # Debug builds move the code into <exe>.debug.dylib; the stub executable imports nothing.
   [ ! -f "${exe_path}.debug.dylib" ] || nm_paths+=("${exe_path}.debug.dylib")
+  if [ "$kind" = app ]; then
+    local lcs orc
+    for bin in "${nm_paths[@]}"; do
+      # A failing or missing otool is a finding: no output must not read as "no Sparkle".
+      orc=0; lcs="$("${OTOOL:-otool}" -L "$bin" 2>"$TMP/otool.err")" || orc=$?
+      if [ "$orc" -ne 0 ]; then
+        fail "$rel" "otool -L ${bin#"$root"/} failed (exit $orc): $(head -n 1 "$TMP/otool.err")"
+        continue
+      fi
+      # Load commands only (indented lines): the first line names the file itself.
+      if grep -Eiq '^[[:space:]].*sparkle' <<<"$lcs"; then
+        fail "$rel" "${bin#"$root"/} links Sparkle (GitHub DMG build only)"
+      fi
+    done
+  fi
   while IFS= read -r sym; do
     sym="${sym%\$INODE64}"
     cat="$(category_for_symbol "$sym")"
@@ -256,6 +287,10 @@ if [ -d "$APP/$PLUGINS" ]; then
     check_bundle "$appex" "$PLUGINS/$(basename "$appex")" ext
   done
 fi
+
+while IFS= read -r fw; do
+  fail "${fw#"$APP"/}" "Sparkle.framework is in the bundle (GitHub DMG build only)"
+done < <(find "$APP" -iname 'Sparkle.framework' 2>/dev/null)
 
 if [ "$FINDINGS" -gt 0 ]; then exit 1; fi
 echo "OK: $APP"

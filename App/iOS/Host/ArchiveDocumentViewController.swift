@@ -1,3 +1,4 @@
+import os
 import SwiftUI
 import UIKit
 
@@ -9,7 +10,18 @@ import UIKit
 /// document goes (`closeDocument`).
 final class ArchiveDocumentViewController: UIDocumentViewController {
     /// The open document's state; nil without one. Internal so tests can stand in for `documentDidOpen`.
-    var screenState: ScreenState?
+    var screenState: ScreenState? {
+        didSet {
+            #if DEBUG
+            screenStateDidChange?(screenState)
+            #endif
+        }
+    }
+    #if DEBUG
+    /// Tests (Debug, as `@testable` needs): told each time `screenState` is set, so they can await the content
+    /// `documentDidOpen` installs.
+    var screenStateDidChange: ((ScreenState?) -> Void)?
+    #endif
     /// The root level's Undo, Redo and Save.
     private var rootEditItems: TrailingEditItems?
 
@@ -219,6 +231,12 @@ final class ArchiveDocumentViewController: UIDocumentViewController {
     /// it shows is in `OpenDocuments` under this session.
     weak var sceneSession: UISceneSession?
 
+    /// A nested archive's controller (#6), presented over its parent (`presentNestedArchive`); set
+    /// before its document. Its document is an untitled copy (`ArchiveDocument.isNestedCopy`) of its
+    /// own (`NestedArchiveCopy`): not in `OpenDocuments`, never bringing another window forward, and
+    /// removed once it has closed. Done takes the place of the back chevron.
+    var isNestedCopy = false
+
     /// Every document the window shows comes through here: the launch browser's pick, Open In
     /// (`SceneDelegate.open`; iOS 17: `DocumentBrowserController.present`), a new archive, and nil
     /// on close (`closeDocument`). A file another window already shows brings that window forward
@@ -231,8 +249,13 @@ final class ArchiveDocumentViewController: UIDocumentViewController {
                 super.document = newValue
                 return
             }
-            if let newValue, OpenDocuments.activateWindow(showing: newValue.fileURL, from: sceneSession) { return }
+            if let newValue, !isNestedCopy,
+               OpenDocuments.activateWindow(showing: newValue.fileURL, from: sceneSession) { return }
             if newValue != nil { dismissWelcomeSheet() }
+            // A nested archive still over this one goes first, its edits dropped: the ways that ask
+            // about them close it before (`closeNestedChild(interactive: true)`).
+            closeNestedChild(interactive: false)
+            if isNestedCopy, let newValue = newValue as? ArchiveDocument { newValue.isNestedCopy = true }
             // The shown document's Text Encoding reopen and conflict questions end with it, now: on a
             // swap its content goes only once the new document has opened, or never if that fails. Its
             // progress sheet's fallback stays until the content goes (`removeContent`): should the open
@@ -256,8 +279,12 @@ final class ArchiveDocumentViewController: UIDocumentViewController {
                 // The old document's close (UIDocumentViewController's) may still save: its entry
                 // stays until it reports closed, and a new document on its file waits for that.
                 let sessionID = sceneSession?.persistentIdentifier
+                let isNestedCopy = isNestedCopy
                 OpenDocuments.trackClosing(old) { old in
-                    if let sessionID {
+                    if isNestedCopy {
+                        // Never registered; its copy goes once nothing writes it any more.
+                        NestedArchiveCopy.remove(old.fileURL)
+                    } else if let sessionID {
                         // Only the old document's own entry: never one the window registered since.
                         OpenDocuments.forget(sessionID: sessionID, document: old)
                     } else {
@@ -265,7 +292,7 @@ final class ArchiveDocumentViewController: UIDocumentViewController {
                     }
                 }
             }
-            if let newValue, let sceneSession {
+            if let newValue, !isNestedCopy, let sceneSession {
                 OpenDocuments.register(newValue.fileURL, session: sceneSession, document: newValue)
             }
             if newValue == nil { removeContent() }
@@ -284,6 +311,15 @@ final class ArchiveDocumentViewController: UIDocumentViewController {
     /// view (iOS 17: the browser).
     func closeDocument() {
         guard document != nil, !isClosing else { return }
+        // A nested archive over this one closes first, asking about its edits (iOS 17: the browser's
+        // dismissal would take it away with this one). Its Cancel keeps both open.
+        if nestedNavigation != nil {
+            closeNestedChild(interactive: true) { [weak self] in self?.closeDocument() }
+            return
+        }
+        // A nested archive's edits are saved as a copy or dropped by now (Done, its alert): its
+        // close writes nothing (`ArchiveDocument.isNestedCopy`) and leaves no unsaved changes.
+        if isNestedCopy { (document as? ArchiveDocument)?.discardChanges() }
         guard let dismissHandler else {
             document = nil
             return
@@ -308,7 +344,7 @@ final class ArchiveDocumentViewController: UIDocumentViewController {
     private(set) lazy var backAction = UIAction { [weak self] _ in self?.closeDocument() }
 
     private func installBackAction() {
-        guard !showsLaunchView else { return }
+        guard !showsLaunchView, !isNestedCopy else { return }
         if navigationItem.backAction !== backAction { navigationItem.backAction = backAction }
     }
 
@@ -328,6 +364,192 @@ final class ArchiveDocumentViewController: UIDocumentViewController {
         }
         rootEditItems?.update()
         installBackAction()
+        installTitleMenu()
+    }
+
+    // MARK: - Title menu
+
+    /// The document's title menu: UIKit's (Rename, Move, Duplicate, Export...), then Test Archive.
+    private func installTitleMenu() {
+        ArchiveTitleMenu.install(on: navigationItem) { [weak self] in self?.screenState }
+    }
+
+    // MARK: - Nested archives (#6)
+
+    private static let logger = Logger(subsystem: "com.kernir.app", category: "nested")
+
+    /// The nested archive presented over this one, from its present until its close has ended.
+    private(set) var nestedNavigation: ArchiveNavigationController?
+
+    /// The nested archive's controller, if one is presented over this one.
+    var nestedChild: ArchiveDocumentViewController? {
+        nestedNavigation?.viewControllers.first as? ArchiveDocumentViewController
+    }
+
+    /// A nested archive's: what runs once its close has ended (`closeNestedChild`); Done's Cancel drops it.
+    private var afterNestedClose: [@MainActor () -> Void] = []
+
+    /// Opens the nested archive whose own copy is at `url` (`ScreenState.openNestedArchive`), full
+    /// screen over this one, as an untitled copy (`isNestedCopy`). Its Done (or ⌘W) closes it
+    /// (`closeDocument` through its `dismissHandler`). A copy that can't come up now goes.
+    /// iOS 18+, "Open in New Window" (#6 S4): the new window's launch root presents it with no
+    /// document of its own (`SceneDelegate.openNestedCopy`); its Done brings the launch view back.
+    func presentNestedArchive(at url: URL) {
+        var top: UIViewController = navigationController ?? self
+        while let next = top.presentedViewController, !next.isBeingDismissed { top = next }
+        guard nestedNavigation == nil, document != nil || showsLaunchView, !isClosing,
+              top.viewIfLoaded?.window != nil else {
+            Self.logger.error("A nested archive can't come up now; its copy goes")
+            NestedArchiveCopy.remove(url)
+            return
+        }
+        let child = ArchiveDocumentViewController(document: nil)
+        child.isNestedCopy = true
+        child.document = ArchiveDocument(fileURL: url)
+        let nav = ArchiveNavigationController(rootViewController: child)
+        nav.navigationBar.prefersLargeTitles = true
+        nav.modalPresentationStyle = .fullScreen
+        nav.takesKeyFocusOnAppear = true
+        child.dismissHandler = { [weak self, weak nav] done in
+            guard let self else { return done() }
+            dismissNested(nav) {
+                done()
+                self.nestedCloseEnded(nav)
+            }
+        }
+        nestedNavigation = nav
+        top.present(nav, animated: true)
+        // UIKit may drop a present without a word (a transition under way): the child then goes.
+        Self.afterTransition(in: top) { [weak self, weak nav] in
+            guard let self, let nav, nestedNavigation === nav, nav.presentingViewController == nil,
+                  !nav.isBeingPresented else { return }
+            Self.logger.error("UIKit dropped a nested archive's present")
+            closeNestedChild(interactive: false)
+        }
+    }
+
+    /// Closes the nested archive over this one, the deepest first, then calls `then`; at once when
+    /// there is none. `interactive`: as its Done, which asks about unsaved edits; its Cancel drops
+    /// `then`. Otherwise (the window going away, a document swapped in directly) its edits are
+    /// dropped and it goes at once, without animation.
+    func closeNestedChild(interactive: Bool, then: @escaping @MainActor () -> Void = {}) {
+        guard let nav = nestedNavigation, let child = nestedChild else {
+            nestedNavigation = nil
+            return then()
+        }
+        guard interactive else {
+            nestedNavigation = nil
+            child.afterNestedClose.removeAll()
+            child.dismissHandler = nil
+            (child.document as? ArchiveDocument)?.discardChanges()
+            // What it runs ends first: the setter's `removeContent` doesn't cancel its operations.
+            child.cancelWorkForDisconnect()
+            // Its own nested archive goes first (the setter), then its document and copy.
+            child.document = nil
+            Self.dismissDiscarded(nav)
+            return then()
+        }
+        child.closeNestedChild(interactive: true) { [weak self, weak child] in
+            guard let self, let child, nestedChild === child else { return then() }
+            child.requestNestedClose(then: then)
+        }
+    }
+
+    /// A nested archive's Done, then `then` once it has closed: the alert asks first about unsaved
+    /// edits. Not open (yet, or its open failed): it closes at once.
+    /// A sheet, preview or alert over it: Done's alert can't come up over that, so, as with ⌘W,
+    /// nothing closes and `then` is dropped (logged).
+    private func requestNestedClose(then: @escaping @MainActor () -> Void) {
+        // A close already under way, or Done's alert already up, runs it once it has ended.
+        guard !isClosing, screenState?.isDoneAlertShown != true else { return afterNestedClose.append(then) }
+        if let presented = navigationController?.presentedViewController, !presented.isBeingDismissed {
+            Self.logger.notice("A nested archive under a sheet can't ask about its edits; it stays open")
+            return
+        }
+        afterNestedClose.append(then)
+        if let screenState {
+            screenState.requestDone()
+        } else {
+            closeDocument()
+        }
+    }
+
+    /// The nested archive's close has ended (off screen, its document let go): what waited for it runs.
+    private func nestedCloseEnded(_ nav: ArchiveNavigationController?) {
+        guard let nav, nestedNavigation === nav else { return }
+        let child = nestedChild
+        nestedNavigation = nil
+        let waiting = child?.afterNestedClose ?? []
+        child?.afterNestedClose.removeAll()
+        // The key focus comes back here: ⌘W, ⌘S and the rest reach this archive again. Not over a
+        // sheet of this archive or its active search: that field keeps the focus.
+        if navigationController?.presentedViewController == nil, screenState?.isSearchPresented != true {
+            navigationController?.becomeFirstResponder()
+        }
+        waiting.forEach { $0() }
+    }
+
+    /// A present or dismissal tried this many times while a transition is under way.
+    private static let nestedRetryLimit = 20
+
+    /// Takes the nested archive's navigation controller off screen, then calls `done` once. Its
+    /// Done alert may still be going away, and UIKit drops a dismissal during a transition: it waits
+    /// for the transition, a few times. Still presented then, the close is aborted.
+    private func dismissNested(_ nav: ArchiveNavigationController?, attempt: Int = 0,
+                               done: @escaping @MainActor () -> Void) {
+        Self.afterTransition(in: nav) { [weak self] in
+            guard let self else { return done() }
+            guard let nav, let presenter = nav.presentingViewController else { return done() }
+            let ended = NestedCloseMark()
+            presenter.dismiss(animated: true) {
+                guard !ended.isSet else { return }
+                ended.isSet = true
+                done()
+            }
+            guard !ended.isSet, !nav.isBeingDismissed, nav.presentingViewController != nil else { return }
+            // Dropped: no dismissal under way, so its completion never comes.
+            ended.isSet = true
+            if attempt + 1 < Self.nestedRetryLimit {
+                dismissNested(nav, attempt: attempt + 1, done: done)
+            } else {
+                Self.logger.error("A nested archive couldn't be dismissed; it stays open")
+                let child = nav.viewControllers.first as? ArchiveDocumentViewController
+                child?.afterNestedClose.removeAll()
+                child?.closeAborted()
+            }
+        }
+    }
+
+    /// Takes a nested archive's navigation controller off screen at once, its close already done
+    /// (`closeNestedChild(interactive: false)`). UIKit drops a dismissal during a transition: it is
+    /// tried again once that is over, a few times.
+    private static func dismissDiscarded(_ nav: UINavigationController, attempt: Int = 0) {
+        guard let presenter = nav.presentingViewController, !nav.isBeingDismissed else { return }
+        presenter.dismiss(animated: false)
+        afterTransition(in: presenter) { [weak nav] in
+            guard let nav, nav.presentingViewController != nil, !nav.isBeingDismissed else { return }
+            guard attempt + 1 < nestedRetryLimit else {
+                return logger.error("A closed nested archive couldn't be dismissed")
+            }
+            dismissDiscarded(nav, attempt: attempt + 1)
+        }
+    }
+
+    /// Runs `body` once the transition under way in `controller`'s presented chain (itself
+    /// included) is over; with none, a moment later (`DocumentBrowserController.afterTransition`).
+    private static func afterTransition(in controller: UIViewController?, _ body: @escaping @MainActor () -> Void) {
+        var current = controller
+        var coordinator: (any UIViewControllerTransitionCoordinator)?
+        while let next = current {
+            if next.isBeingPresented || next.isBeingDismissed {
+                coordinator = next.transitionCoordinator
+                break
+            }
+            current = next.presentedViewController
+        }
+        DocumentBrowserController.afterTransition(animate: coordinator.map { coordinator in
+            { completion in coordinator.animate(alongsideTransition: nil) { _ in completion() } }
+        }, body)
     }
 
     // MARK: - Content
@@ -338,6 +560,21 @@ final class ArchiveDocumentViewController: UIDocumentViewController {
         state.openFolder = { [weak self] path in self?.pushFolder(at: path) }
         state.closeDocument = { [weak self] in self?.closeDocument() }
         state.closeUnlistedFolders = { [weak self] in self?.popUnlistedFolders() }
+        state.openNestedArchive = { [weak self] url in
+            guard let self else {
+                NestedArchiveCopy.remove(url)
+                return
+            }
+            presentNestedArchive(at: url)
+        }
+        // iPad with multiple windows (#6 S4): "Open in New Window".
+        if NestedArchiveWindow.isOffered() {
+            state.openNestedArchiveInNewWindow = { url in SceneDelegate.openNestedCopyInNewWindow(url) }
+        }
+        if isNestedCopy {
+            // Done's Cancel (or its "Save…" cancelled): what waited for the close won't happen.
+            state.doneDidCancel = { [weak self] in self?.afterNestedClose.removeAll() }
+        }
         screenState = state
         archiveNavigationController?.screenState = state
         rootHost.rootView = AnyView(FolderScreen(state: state, path: "", isRoot: true))
@@ -373,6 +610,24 @@ final class ArchiveDocumentViewController: UIDocumentViewController {
         if kept.count != levels.count { navigationController.setViewControllers(kept, animated: true) }
     }
 
+    /// The window is going (`SceneDelegate.sceneDidDisconnect`): its document closes, but the content stays
+    /// (`removeContent` doesn't run). Test Archive's read, and the conflict questions' and Extract Here's
+    /// hand-offs, would go on acting on the closed document. Nobody is left to tap the progress sheet's
+    /// Cancel, so the operation under it is cancelled as that Cancel would (`cancelRunningOperation`).
+    func cancelWorkForDisconnect() {
+        screenState?.cancelExtraction()
+        screenState?.cancelExtractHere()
+        screenState?.cancelArchiveTest()
+        screenState?.cancelRunningOperation()
+    }
+
+    /// The window went to the background (`SceneDelegate.sceneDidEnterBackground`): this archive's screen
+    /// hears of it, and the nested archive's over it (`ScreenState.windowDidEnterBackground`).
+    func windowDidEnterBackground() {
+        screenState?.windowDidEnterBackground()
+        nestedChild?.windowDidEnterBackground()
+    }
+
     /// The document has gone. SwiftUI's search and bar items would otherwise stay in the shared
     /// navigation item, with the search bar on top of the next document.
     private func removeContent() {
@@ -385,6 +640,8 @@ final class ArchiveDocumentViewController: UIDocumentViewController {
         screenState?.cancelProgressSheetFallback()
         // The Move sheet, a confirmed move or a Replace question for a move would act on the next document.
         screenState?.cancelPendingMove()
+        // Test Archive would show its result, or test again with a typed password, after the close.
+        screenState?.cancelArchiveTest()
         screenState = nil
         archiveNavigationController?.screenState = nil
         rootEditItems = nil
@@ -420,6 +677,9 @@ final class ArchiveDocumentViewController: UIDocumentViewController {
     }
 }
 
+/// A one-shot mark shared by a dismissal's completion and the check after it (`dismissNested`).
+@MainActor private final class NestedCloseMark { var isSet = false }
+
 /// iOS 18+: the launch view's browser. New Archive's sheet, and the new archive opening in place.
 extension ArchiveDocumentViewController: @preconcurrency UIDocumentBrowserViewControllerDelegate {
     func documentBrowser(_ controller: UIDocumentBrowserViewController,
@@ -449,6 +709,18 @@ final class FolderHostingController: UIHostingController<FolderScreen> {
     init(state: ScreenState, path: String) {
         super.init(rootView: FolderScreen(state: state, path: path, isRoot: false))
         editItems = TrailingEditItems(state: state, navigationItem: navigationItem)
+        installTitleMenu()
+    }
+
+    /// Test Archive in this level's title menu, as at the root. Again on each appearance, should the
+    /// hosted view's toolbar have replaced the provider; `ArchiveTitleMenu` wraps only once.
+    override func viewIsAppearing(_ animated: Bool) {
+        super.viewIsAppearing(animated)
+        installTitleMenu()
+    }
+
+    private func installTitleMenu() {
+        ArchiveTitleMenu.install(on: navigationItem) { [weak self] in self?.rootView.state }
     }
 
     @available(*, unavailable)
@@ -469,4 +741,38 @@ final class FolderHostingController: UIHostingController<FolderScreen> {
     /// The document's, as at the root: the system's undo (Edit menu, gestures) reaches this
     /// level's edits. The name alert's own while it is up (`ScreenState.renameUndoManager`).
     override var undoManager: UndoManager? { rootView.state.responderUndoManager }
+}
+
+/// Test Archive in a level's title menu (every level, so it's reachable on iPhone; File > Test Archive on
+/// iPad), after whatever the menu already had: UIKit's document actions at the root, nothing on a pushed level.
+@MainActor enum ArchiveTitleMenu {
+    /// Handed to a title menu provider to tell ours: ours answers with a menu identified by `marker`.
+    static let probe = UIAction(title: "") { _ in }
+    static let marker = UIMenu.Identifier("com.kernir.archive.titleMenu")
+
+    /// Wraps `item`'s title menu provider, once: a provider that answers `probe` with `marker` is already
+    /// ours. UIKit may set a new provider on a later update; that one is wrapped in turn.
+    static func install(on item: UINavigationItem, state: @escaping @MainActor () -> ScreenState?) {
+        let current = item.titleMenuProvider
+        if let current, current([probe])?.identifier == marker { return }
+        item.titleMenuProvider = { suggested in
+            if suggested.contains(where: { $0 === probe }) {
+                return UIMenu(identifier: marker, children: [])
+            }
+            let base = current?(suggested) ?? UIMenu(children: suggested)
+            guard let state = state() else { return base }
+            return base.replacingChildren(base.children + [archiveSection(state)])
+        }
+    }
+
+    /// Test Archive, as File > Test Archive on iPad (`ArchiveCommands.testArchive`).
+    static func archiveSection(_ state: ScreenState) -> UIMenu {
+        let test = UIAction(title: ArchiveCommands.testArchive.title,
+                            image: UIImage(systemName: "checkmark.shield")) { [weak state] _ in
+            guard let state else { return }
+            Task { await state.testArchive() }
+        }
+        if !state.canTestArchive { test.attributes = .disabled }
+        return UIMenu(options: .displayInline, children: [test])
+    }
 }

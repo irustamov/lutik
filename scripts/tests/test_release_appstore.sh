@@ -132,7 +132,7 @@ test_platform_args_ios() {
 test_platform_args_mac() {
   run_fake_appstore -- mac --version 1.2.3
   [ "$AS_RC" -eq 0 ]
-  grep '^xcodebuild archive' "$AS_LOG" | grep -q -- '-scheme KernirMac'
+  grep '^xcodebuild archive' "$AS_LOG" | grep -Eq -- '-scheme KernirMac( |$)'
   grep '^xcodebuild archive' "$AS_LOG" | grep -q -- '-destination generic/platform=macOS'
   grep '^xcodebuild archive' "$AS_LOG" | grep -q -- 'build/Lutik-mac.xcarchive'
   grep '^xcodebuild -exportArchive' "$AS_LOG" | grep -q -- 'AppStoreMac.plist'
@@ -235,6 +235,25 @@ test_build_number_override_validated() {
   done
 }
 
+test_appstore_mac_archives_store_scheme_not_direct() {
+  # The App Store build must never be the Sparkle-carrying KernirMacDirect (#9), online or --offline.
+  local mode
+  for mode in online offline; do
+    if [ "$mode" = offline ]; then
+      run_fake_appstore -- mac --offline --version 1.2.3
+    else
+      run_fake_appstore -- mac --version 1.2.3
+    fi
+    [ "$AS_RC" -eq 0 ] || { echo "$mode: rc=$AS_RC" >&2; cat "$AS_ERR" >&2; return 1; }
+    grep '^xcodebuild archive' "$AS_LOG" | grep -Eq -- '-scheme KernirMac( |$)' \
+      || { echo "$mode: archive is not -scheme KernirMac" >&2; return 1; }
+    if grep -q 'KernirMacDirect' "$AS_LOG" "$AS_GEN_LOG"; then
+      echo "$mode: App Store mac build used KernirMacDirect" >&2; return 1
+    fi
+    rm -rf "$AS_TMP"
+  done
+}
+
 # ---- --offline ----
 
 test_offline_needs_no_credentials() {
@@ -292,4 +311,38 @@ test_cleanup_unregisters_everything_under_build() {
   # The exit cleanup must unregister every built app under $BUILD (also an old Kernir-<platform>.xcarchive),
   # not only the new Lutik archive and DerivedData. Static check: the real run would touch the repo's build/.
   grep -qE '^  unregister_apps_under "\$BUILD"$' "$AS_SCRIPT"
+}
+
+# ---- bundle checker on the export/upload path ----
+
+test_export_runs_checker_before_export() {
+  local plat
+  for plat in mac ios; do
+    run_fake_appstore -- "$plat" --version 1.2.3
+    [ "$AS_RC" -eq 0 ] || { echo "rc=$AS_RC" >&2; cat "$AS_ERR" >&2; return 1; }
+    grep -q -- "--platform $plat .*Products/Applications/Lutik.app\$" "$AS_CHECKER_LOG" \
+      || { echo "checker not run for $plat: $(cat "$AS_CHECKER_LOG")" >&2; return 1; }
+    grep -q -- '-exportArchive' "$AS_LOG" || { echo "clean app did not export" >&2; return 1; }
+    rm -rf "$AS_TMP"
+  done
+}
+
+test_export_checker_failure_aborts_before_export() {
+  # A Sparkle/SU-key app must never reach -exportArchive (or the upload), with or without --upload.
+  local plat mode
+  for plat in mac ios; do
+    for mode in export upload; do
+      if [ "$mode" = upload ]; then
+        run_fake_appstore FAKE_CHECKER_RC=1 KERNIR_ALLOW_UPLOAD=1 -- "$plat" --version 1.2.3 --upload
+      else
+        run_fake_appstore FAKE_CHECKER_RC=1 -- "$plat" --version 1.2.3
+      fi
+      [ "$AS_RC" -ne 0 ] || { echo "$plat $mode: checker failure did not abort" >&2; return 1; }
+      grep -q -- "--platform $plat " "$AS_CHECKER_LOG" || { echo "$plat $mode: checker not run" >&2; return 1; }
+      if grep -q -- '-exportArchive' "$AS_LOG"; then echo "$plat $mode: exported after checker failure" >&2; return 1; fi
+      grep -qi 'bundle check' "$AS_ERR" || { echo "$plat $mode: no clear message: $(cat "$AS_ERR")" >&2; return 1; }
+      assert_no_temp_leftovers || return 1
+      rm -rf "$AS_TMP"
+    done
+  done
 }

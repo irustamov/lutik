@@ -79,7 +79,7 @@ final class QALayoutUITests: XCTestCase {
         let bar = app.navigationBars["docs"]
         XCTAssertTrue(bar.exists, file: file, line: line)
 
-        app.navigationBars.buttons["BackButton"].tap()
+        app.backButton.tap()
         XCTAssertTrue(app.row("hello.txt").waitForExistence(timeout: 5), "back at the root", file: file, line: line)
         XCTAssertTrue(app.row("docs/notes.txt").waitForNonExistence(timeout: 5), file: file, line: line)
     }

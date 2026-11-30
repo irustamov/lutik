@@ -7,13 +7,22 @@ import SwiftUI
 final class PreviewViewController: NSViewController, QLPreviewingController {
     private static let log = Logger(subsystem: "com.kernir.app", category: "preview")
 
+    /// Extracts inner archives for drill-in (#6): the engine's capped extraction. nil turns drill-in off (no row
+    /// opens, the plain listing), for tests.
+    var extractor: (any InnerArchiveExtracting)? = PreviewEntryExtractor()
+
+    /// The preview's levels; their temporary folders go away with the controller.
+    private(set) var stack: NestedPreviewStack?
+
     override func loadView() { view = NSView() }
 
     /// Errors propagate so Quick Look falls back to its generic preview.
     func preparePreviewOfFile(at url: URL) async throws {
         let started = ContinuousClock.now
         let content = try await PreviewLoader.load(url)
-        let hosting = NSHostingView(rootView: ArchivePreviewView(content: content))
+        let stack = NestedPreviewStack(rootURL: url, rootContent: content, extractor: extractor)
+        self.stack = stack
+        let hosting = NSHostingView(rootView: ArchivePreviewView(stack: stack))
         // Fill whatever size the panel gives us instead of shrinking to the
         // SwiftUI ideal size (ContentUnavailableView is small).
         hosting.sizingOptions = []

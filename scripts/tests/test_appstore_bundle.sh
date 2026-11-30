@@ -88,6 +88,10 @@ ab_type_decls() {
 # Content types (space separated, empty = key omitted): AB_DOC_TYPES (app LSItemContentTypes),
 # AB_APP_IMPORTS AB_APP_EXPORTS (app UTImported/UTExportedTypeDeclarations), AB_QL_TYPES
 # (appex QLSupportedContentTypes), AB_APPEX_IMPORTS.
+# Sparkle (#9: only the GitHub DMG build has it): AB_SU_KEY (adds this top-level string key to the
+# app Info.plist), AB_MACH_LOOKUP(1 adds the mach-lookup temporary-exception entitlement to the
+# app's signature), AB_SPARKLE_IN (app|appex: plants Sparkle.framework in that bundle's Frameworks
+# after signing).
 ab_bundle() {
   local dir="$1" platform="$2"; shift 2
   local app="$dir/Lutik.app" root exe_dir res_dir appex aroot thumb="" troot="" ents sbx r
@@ -124,6 +128,7 @@ ab_bundle() {
   fi
   ab_type_decls "$root/Info.plist" UTImportedTypeDeclarations "${AB_APP_IMPORTS:-}"
   ab_type_decls "$root/Info.plist" UTExportedTypeDeclarations "${AB_APP_EXPORTS:-}"
+  [ -z "${AB_SU_KEY:-}" ] || plutil -insert "$AB_SU_KEY" -string 'https://lutik.io/appcast.xml' "$root/Info.plist"
   for r in "$aroot" ${troot:+"$troot"}; do
     [ -z "${AB_QL_TYPES:-}" ] || plutil -insert NSExtension -json "{\"NSExtensionAttributes\":{\"QLSupportedContentTypes\":$(ab_json_list "$AB_QL_TYPES")}}" "$r/Info.plist"
     ab_type_decls "$r/Info.plist" UTImportedTypeDeclarations "${AB_APPEX_IMPORTS:-}"
@@ -148,15 +153,30 @@ ab_bundle() {
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0"><dict><key>com.apple.security.app-sandbox</key><true/></dict></plist>
 PL
+  if [ "${AB_MACH_LOOKUP:-0}" = 1 ]; then
+    cp "$ents" "$dir/app-ml.entitlements"
+    plutil -insert 'com\.apple\.security\.temporary-exception\.mach-lookup\.global-name' \
+      -json '["com.kernir.app-spks","com.kernir.app-spki"]' "$dir/app-ml.entitlements"
+  fi
   if [ "${AB_APPEX_SANDBOX:-1}" = 0 ]; then
     printf '%s' '<?xml version="1.0" encoding="UTF-8"?><plist version="1.0"><dict/></plist>' > "$sbx"
   else
     cp "$ents" "$sbx"
   fi
+  if [ "${AB_APPEX_MACH_LOOKUP:-0}" = 1 ]; then
+    plutil -insert 'com\.apple\.security\.temporary-exception\.mach-lookup\.global-name' \
+      -json '["com.kernir.app-spks"]' "$sbx"
+  fi
   codesign -s - --entitlements "$sbx" -f "$appex" >/dev/null 2>&1
   [ -z "$thumb" ] || codesign -s - --entitlements "$sbx" -f "$thumb" >/dev/null 2>&1
-  codesign -s - --entitlements "$ents" -f "$app" >/dev/null 2>&1
+  local app_ents="$ents"
+  [ "${AB_MACH_LOOKUP:-0}" != 1 ] || app_ents="$dir/app-ml.entitlements"
+  codesign -s - --entitlements "$app_ents" -f "$app" >/dev/null 2>&1
   [ "${AB_MANIFEST_AT_ROOT:-0}" != 1 ] || mv "$dir/PrivacyInfo.xcprivacy" "$app/PrivacyInfo.xcprivacy"
+  case "${AB_SPARKLE_IN:-}" in
+    app) mkdir -p "$root/Frameworks/Sparkle.framework/Versions/B" ;;
+    appex) mkdir -p "$aroot/Frameworks/Sparkle.framework/Versions/B" ;;
+  esac
   AB_APP="$app"
 }
 
@@ -172,6 +192,26 @@ ab_teardown() { rm -rf "$AB_TMP"; }
 
 ab_expect_fail() {  # fails the test, showing the checker output
   echo "unexpected checker result rc=$AB_RC" >&2; echo "stdout: $AB_OUT" >&2; echo "stderr: $AB_ERR" >&2; return 1
+}
+
+# Write a fake otool to $AB_TMP/fake-otool: "otool -L FILE" lists libSystem, plus a Sparkle
+# load command when FILE ends in $FAKE_OTOOL_SPARKLE_SUFFIX (set when running the checker).
+# FAKE_OTOOL_FAIL_SUFFIX: for a FILE ending in it, print an error and exit 1 (as otool does for a bad file).
+ab_fake_otool() {
+  cat > "$AB_TMP/fake-otool" <<'OT'
+#!/bin/bash
+f="${!#}"
+case "$f" in
+  *"${FAKE_OTOOL_FAIL_SUFFIX:-/nonexistent}") printf 'otool: error: %s: truncated or malformed object\n' "$f" >&2; exit 1 ;;
+esac
+printf '%s:\n' "$f"
+printf '\t/usr/lib/libSystem.B.dylib (compatibility version 1.0.0, current version 1351.0.0)\n'
+case "$f" in
+  *"${FAKE_OTOOL_SPARKLE_SUFFIX:-/nonexistent}")
+    printf '\t@rpath/Sparkle.framework/Versions/B/Sparkle (compatibility version 1.6.0, current version 2.10.1)\n' ;;
+esac
+OT
+  chmod +x "$AB_TMP/fake-otool"
 }
 
 test_appstore_bundle_clean_mac_passes() {
@@ -452,4 +492,137 @@ test_appstore_bundle_usage() {
   [ "$rc" -eq 2 ]
   # --help is a request, not an error (test_playbook_commands_exist runs it).
   grep -q '^Usage:' <<<"$("$AB_SCRIPT" --help 2>/dev/null)"
+}
+
+# ---- Sparkle (#9): the App Store bundle must carry none of the GitHub DMG updater ----
+
+test_appstore_bundle_sparkle_framework_fails() {
+  local where
+  for where in app appex; do
+    ab_setup
+    AB_SPARKLE_IN=$where AB_MANIFEST_CATS="FileTimestamp" ab_bundle "$AB_TMP/b" mac stat
+    ab_run "$AB_APP"
+    [ "$AB_RC" -eq 1 ] || ab_expect_fail
+    grep -q 'FAIL: .*Sparkle\.framework' <<<"$AB_ERR" || { echo "$where: no Sparkle.framework finding" >&2; ab_expect_fail; }
+    ab_teardown
+  done
+}
+
+test_appstore_bundle_su_key_fails() {
+  ab_setup
+  AB_SU_KEY=SUFeedURL AB_MANIFEST_CATS="FileTimestamp" ab_bundle "$AB_TMP/b" mac stat
+  ab_run "$AB_APP"
+  [ "$AB_RC" -eq 1 ] || ab_expect_fail
+  grep -q '^FAIL: Lutik.app: .*SUFeedURL' <<<"$AB_ERR" || ab_expect_fail
+  ab_teardown
+}
+
+test_appstore_bundle_mach_lookup_entitlement_fails() {
+  ab_setup
+  AB_MACH_LOOKUP=1 AB_MANIFEST_CATS="FileTimestamp" ab_bundle "$AB_TMP/b" mac stat
+  ab_run "$AB_APP"
+  [ "$AB_RC" -eq 1 ] || ab_expect_fail
+  grep -q '^FAIL: Lutik.app: .*mach-lookup' <<<"$AB_ERR" || ab_expect_fail
+  ab_teardown
+}
+
+test_appstore_bundle_sparkle_link_fails() {
+  ab_setup
+  ab_fake_otool
+  AB_MANIFEST_CATS="FileTimestamp" ab_bundle "$AB_TMP/b" mac stat
+  # Control: the fake otool without a Sparkle line keeps the clean bundle clean.
+  OTOOL="$AB_TMP/fake-otool" ab_run "$AB_APP"
+  [ "$AB_RC" -eq 0 ] || ab_expect_fail
+  OTOOL="$AB_TMP/fake-otool" FAKE_OTOOL_SPARKLE_SUFFIX=/MacOS/Lutik ab_run "$AB_APP"
+  [ "$AB_RC" -eq 1 ] || ab_expect_fail
+  grep -q '^FAIL: Lutik.app: .*links Sparkle' <<<"$AB_ERR" || ab_expect_fail
+  ab_teardown
+  # Debug builds: the code (and its load commands) sit in Lutik.debug.dylib.
+  ab_setup
+  ab_fake_otool
+  AB_DEBUG_DYLIB_SYMBOLS="stat" AB_MANIFEST_CATS="FileTimestamp" ab_bundle "$AB_TMP/b" mac
+  OTOOL="$AB_TMP/fake-otool" FAKE_OTOOL_SPARKLE_SUFFIX=/Lutik.debug.dylib ab_run "$AB_APP"
+  [ "$AB_RC" -eq 1 ] || ab_expect_fail
+  grep -q '^FAIL: Lutik.app: .*Lutik.debug.dylib links Sparkle' <<<"$AB_ERR" || ab_expect_fail
+  ab_teardown
+}
+
+test_appstore_bundle_otool_failure_fails() {
+  # otool -L failing (or missing) must be a finding, not a silent pass of the Sparkle-link check.
+  ab_setup
+  ab_fake_otool
+  AB_MANIFEST_CATS="FileTimestamp" ab_bundle "$AB_TMP/b" mac stat
+  OTOOL="$AB_TMP/fake-otool" FAKE_OTOOL_FAIL_SUFFIX=/MacOS/Lutik ab_run "$AB_APP"
+  [ "$AB_RC" -eq 1 ] || ab_expect_fail
+  grep -q '^FAIL: Lutik.app: .*otool -L' <<<"$AB_ERR" || ab_expect_fail
+  OTOOL="$AB_TMP/no-such-otool" ab_run "$AB_APP"
+  [ "$AB_RC" -eq 1 ] || ab_expect_fail
+  grep -q '^FAIL: Lutik.app: .*otool -L' <<<"$AB_ERR" || ab_expect_fail
+  ab_teardown
+}
+
+test_appstore_bundle_appex_mach_lookup_fails() {
+  ab_setup
+  AB_APPEX_MACH_LOOKUP=1 AB_MANIFEST_CATS="FileTimestamp" ab_bundle "$AB_TMP/b" mac stat
+  ab_run "$AB_APP"
+  [ "$AB_RC" -eq 1 ] || ab_expect_fail
+  grep -q '^FAIL: Contents/PlugIns/QL.appex: .*mach-lookup' <<<"$AB_ERR" || ab_expect_fail
+  ab_teardown
+}
+
+# ---- The source manifests: every required-reason API category the shipped code uses ----
+
+# Apple's approved reason codes per required-reason API category.
+ab_allowed_reasons() {
+  case "$1" in
+    NSPrivacyAccessedAPICategoryFileTimestamp) echo "DDA9.1 C617.1 3B52.1 0A2A.1" ;;
+    NSPrivacyAccessedAPICategorySystemBootTime) echo "35F9.1 8FFB.1 3D61.1" ;;
+    NSPrivacyAccessedAPICategoryDiskSpace) echo "85F4.1 E174.1 7D9E.1 B728.1" ;;
+    NSPrivacyAccessedAPICategoryActiveKeyboards) echo "3EC4.1 54BD.1" ;;
+    NSPrivacyAccessedAPICategoryUserDefaults) echo "CA92.1 1C8F.1 C56D.1 AC6B.1" ;;
+  esac
+}
+
+# Each source PrivacyInfo.xcprivacy declares the categories its target's code uses (with at least
+# one reason, every reason one Apple approves for that category). Release archives import:
+#   iOS app: stat/fstat/lstat/fstatat, statfs + volumeAvailableCapacityForImportantUsage
+#     (PreviewQueue, PreviewExtraction), NSUserDefaults (UserDefaults.standard, @AppStorage),
+#     ProcessInfo.systemUptime (StagingSweep, FilePreview; the checker cannot see it, nm shows no
+#     symbol for an Objective-C property);
+#   Mac app: the same set (and ExclusiveCopy's fstatfs, StagingSweep's systemUptime);
+#   both Quick Look extensions: the stat family (libarchive) and statfs (PreviewExtraction's
+#     free-space check before a nested preview extracts an entry);
+#   both thumbnail extensions: none.
+test_appstore_bundle_source_manifests_cover_required_apis() {
+  local entry path want manifest n i t r j cats have reason allowed
+  for entry in \
+    "App/iOS:FileTimestamp DiskSpace UserDefaults SystemBootTime" \
+    "App/macOS:FileTimestamp DiskSpace UserDefaults SystemBootTime" \
+    "Extensions/QuickLookIOS:FileTimestamp DiskSpace" \
+    "Extensions/QuickLookMac:FileTimestamp DiskSpace" \
+    "Extensions/ThumbnailIOS:" \
+    "Extensions/ThumbnailMac:"; do
+    path="${entry%%:*}"; want="${entry#*:}"
+    manifest="$REPO_ROOT/$path/PrivacyInfo.xcprivacy"
+    plutil -lint "$manifest" >/dev/null || { echo "$path: not a valid plist" >&2; return 1; }
+    [ "$(plutil -extract NSPrivacyTracking raw -o - "$manifest")" = false ] \
+      || { echo "$path: NSPrivacyTracking is not false" >&2; return 1; }
+    have=""
+    n="$(plutil -extract NSPrivacyAccessedAPITypes raw -o - "$manifest" 2>/dev/null)"; n="${n:-0}"
+    for ((i = 0; i < n; i++)); do
+      t="$(plutil -extract "NSPrivacyAccessedAPITypes.$i.NSPrivacyAccessedAPIType" raw -o - "$manifest" 2>/dev/null)"
+      allowed="$(ab_allowed_reasons "$t")"
+      [ -n "$allowed" ] || { echo "$path: unknown category '$t'" >&2; return 1; }
+      r="$(plutil -extract "NSPrivacyAccessedAPITypes.$i.NSPrivacyAccessedAPITypeReasons" raw -o - "$manifest" 2>/dev/null)"
+      [ "${r:-0}" -gt 0 ] || { echo "$path: $t has no reason" >&2; return 1; }
+      for ((j = 0; j < r; j++)); do
+        reason="$(plutil -extract "NSPrivacyAccessedAPITypes.$i.NSPrivacyAccessedAPITypeReasons.$j" raw -o - "$manifest")"
+        case " $allowed " in *" $reason "*) ;; *) echo "$path: $t reason '$reason' is not one of: $allowed" >&2; return 1 ;; esac
+      done
+      have="$have ${t#NSPrivacyAccessedAPICategory}"
+    done
+    cats="$(tr ' ' '\n' <<<"$want" | sed '/^$/d' | sort | tr '\n' ' ')"
+    have="$(tr ' ' '\n' <<<"$have" | sed '/^$/d' | sort | tr '\n' ' ')"
+    [ "$have" = "$cats" ] || { echo "$path: declares '$have', expected '$cats'" >&2; return 1; }
+  done
 }

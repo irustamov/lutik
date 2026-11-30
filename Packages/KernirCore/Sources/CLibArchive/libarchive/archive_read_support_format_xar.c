@@ -1609,8 +1609,8 @@ decompression_init(struct archive_read *a, enum enctype encoding)
 #endif
 #if defined(HAVE_LZMA_H) && defined(HAVE_LIBLZMA)
 #if LZMA_VERSION_MAJOR >= 5
-/* Effectively disable the limiter. */
-#define LZMA_MEMLIMIT   UINT64_MAX
+/* Kernir patch 0026: limited (upstream: UINT64_MAX). */
+#define LZMA_MEMLIMIT   kernir_lzma_memlimit_get()
 #else
 /* NOTE: This needs to check memory size which running system has. */
 #define LZMA_MEMLIMIT   (1U << 30)
@@ -1784,6 +1784,11 @@ decompress(struct archive_read *a, const void **buff, size_t *outbytes,
 			/* FALLTHROUGH */
 		case LZMA_OK: /* Decompressor made some progress. */
 			break;
+		case LZMA_MEMLIMIT_ERROR: /* Kernir patch 0026 */
+			archive_set_error(&(a->archive),
+			    ARCHIVE_ERRNO_FILE_FORMAT,
+			    KERNIR_LZMA_MEMLIMIT_MESSAGE);
+			return (ARCHIVE_FATAL);
 		default:
 			archive_set_error(&(a->archive),
 			    ARCHIVE_ERRNO_MISC,

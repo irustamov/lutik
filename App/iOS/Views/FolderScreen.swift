@@ -31,8 +31,8 @@ struct FolderScreen: View {
     @AppStorage(FolderSortOrder.defaultsKey) private var sortOrder = FolderSortOrder.default
     /// The level's sorted rows, kept between body rebuilds that don't change them.
     @State private var sortedRows = SortedLevelCache()
-    /// The rows' bottom edges on screen, for the drop layer below them.
-    @State private var rowBottoms = ArchiveRowBottoms()
+    /// The list's rows (`ArchiveListView`), kept as `sortedRows` keeps the sorted ones.
+    @State private var listRows = ArchiveListRowCache()
 
     init(state: ScreenState, path: String, isRoot: Bool) {
         self.state = state
@@ -40,7 +40,9 @@ struct FolderScreen: View {
         self.isRoot = isRoot
     }
 
-    var body: some View {
+    /// The level with its file mover, titles, search, toolbar, sheets and first alerts; `body` adds
+    /// the rest (split for the type checker).
+    private var contentWithSheets: some View {
         contentWithInfo
             // Apart from `.fileImporter`: like two importers (see `isImporting`), two file pickers on one
             // view may not both come up. The Photos picker is apart too, in `contentWithInfo`.
@@ -48,7 +50,7 @@ struct FolderScreen: View {
                 if case .failure(let error) = result {
                     state.copyMoveDidFinish(error: error)
                 } else {
-                    state.copyMoveDidFinish()
+                    state.copyMoveDidFinish(moved: true)
                 }
             } onCancellation: {
                 state.copyMoveDidFinish()
@@ -58,7 +60,6 @@ struct FolderScreen: View {
             .toolbar {
                 if state.model != nil { toolbar }
             }
-            .environment(\.editMode, .constant(state.isSelecting ? .active : .inactive))
             .onAppear {
                 isVisible = true
                 // A level coming on screen with Extract Here waiting on a picker that isn't up.
@@ -73,6 +74,7 @@ struct FolderScreen: View {
             }
             .sheet(isPresented: presented(state.isLocked)) {
                 PasswordSheet(name: state.name, error: state.passwordError, hint: state.passwordHint,
+                              offersRemember: state.offersRememberPassword,
                               unlock: { await state.unlock(password: $0, remember: $1) },
                               cancel: { state.cancelUnlock() })
             }
@@ -116,11 +118,18 @@ struct FolderScreen: View {
                 Button("Replace", role: .destructive) { state.confirmReplacement() }
                 Button("Cancel", role: .cancel) { state.cancelReplacement() }
             }
+    }
+
+    var body: some View {
+        contentWithSheets
+            // A nested archive's Done (or ⌘W) with unsaved edits (#6, `ScreenState.requestDone`).
+            .modifier(DoneAlert(state: state, isPresented: presented(state.isDoneAlertShown)))
             // Rename, and New Folder's name: Cancel keeps the name (and a new folder, as Files does).
             .modifier(RenameAlert(state: state, isPresented: presented(state.canShowRename)))
             // Save in an archive with Mac metadata asks once whether to keep it (`MacMetadataSaveQuestion`).
-            .modifier(MacMetadataQuestionAlert(state: state, isPresented: presented(
-                state.macMetadataQuestion && state.presentedAlert == nil && state.activeProgress == nil)))
+            .modifier(MacMetadataQuestionAlert(state: state, isPresented: presented(state.canShowMacMetadataQuestion)))
+            // Save over the original asks first whether to test it, as the setting says (Ask).
+            .modifier(TestBeforeReplaceAlert(state: state, isPresented: presented(state.canShowTestBeforeReplaceQuestion)))
             // Extract into a folder that already has these names: one question per item, as Finder asks.
             // Each question is an alert of its own: an answer takes it away, and the next one comes
             // only once the alert's condition has gone false, here, and UIKit has had a moment to take
@@ -136,6 +145,10 @@ struct FolderScreen: View {
                 imported(result, for: importPurpose)
             } onCancellation: {
                 if importPurpose == .extractHere { Task { await state.extractHereFolderPicked(nil) } }
+                if importPurpose == .extractUndamaged { state.cancelUndamagedExtraction() }
+            }
+            .onChange(of: isImporting) { _, importing in
+                if !importing { closeUndamagedPickerLater() }
             }
             // Choose Folder… starts in the folder that holds the parts; Extract Here's picker for
             // the archive's folder starts there.
@@ -150,7 +163,9 @@ struct FolderScreen: View {
             // It swipes through this level's files as listed, each extracted only when shown.
             .background(FilePreview(url: state.previewFolder == path ? state.previewURL : nil,
                                     makeQueue: { state.previewQueue(listing: items) },
-                                    dismiss: { state.previewURL = nil }))
+                                    dismiss: { state.previewURL = nil },
+                                    canEdit: { state.allowsEditing },
+                                    saveEdit: { state.savePreviewEdit($0, edited: $1) }))
             .onChange(of: pickedPhotos) { _, items in
                 guard !items.isEmpty else { return }
                 pickedPhotos = []
@@ -165,6 +180,11 @@ struct FolderScreen: View {
         case (.success(let urls), .extract(let paths)):
             guard let folder = urls.first else { return }
             Task { await state.extract(paths, to: folder) }
+        case (.success(let urls), .extractUndamaged):
+            guard let folder = urls.first else { return state.cancelUndamagedExtraction() }
+            // Taken now, before `closeUndamagedPickerLater` a turn later.
+            let request = state.takeUndamagedExtraction()
+            Task { await state.extractUndamagedItems(request, to: folder) }
         case (.success(let urls), .grantFolder):
             guard let folder = urls.first else { return }
             Task { await state.grantFolder(folder) }
@@ -173,7 +193,8 @@ struct FolderScreen: View {
         case (.failure(let error), .add):
             state.alert = AlertContent(title: String(localized: "Couldn't add files"),
                                        message: error.localizedDescription)
-        case (.failure(let error), .extract):
+        case (.failure(let error), .extract), (.failure(let error), .extractUndamaged):
+            state.cancelUndamagedExtraction()
             state.alert = AlertContent(title: String(localized: "Couldn't extract"),
                                        message: error.localizedDescription)
         case (.failure(let error), .grantFolder):
@@ -192,7 +213,7 @@ struct FolderScreen: View {
         switch importPurpose {
         case .grantFolder: state.volumeError?.folder
         case .extractHere: state.extractHereRequest?.step == .grant ? state.extractHereRequest?.folder : nil
-        case .add, .extract: nil
+        case .add, .extract, .extractUndamaged: nil
         }
     }
 
@@ -238,6 +259,31 @@ struct FolderScreen: View {
         isImporting = true
     }
 
+    /// The test result sheet has gone after Extract Undamaged Items… (`ScreenState.awaitsUndamagedFolder`): asks
+    /// for a destination folder as Extract does, then extracts the undamaged items into it.
+    private func chooseUndamagedExtractionFolder() {
+        guard state.awaitsUndamagedFolder else { return }
+        guard state.canExtract, !isImporting else { return state.cancelUndamagedExtraction() }
+        #if DEBUG
+        // UI tests: the folder from `-KernirExtractDestination`, as if picked in Files.
+        if let folder = SceneDelegate.extractDestination {
+            return imported(.success([folder]), for: .extractUndamaged)
+        }
+        #endif
+        importPurpose = .extractUndamaged
+        isImporting = true
+    }
+
+    /// Extract Undamaged Items…'s safety net, as Extract Here's (`closeExtractHerePickerLater`): a turn after the
+    /// picker went, a request still waiting on it is dropped (`ScreenState.undamagedPickerDidClose`), so a
+    /// picker that went without calling back, or never came up, leaves nothing for a later result sheet.
+    private func closeUndamagedPickerLater() {
+        Task {
+            guard !isImporting else { return }
+            state.undamagedPickerDidClose()
+        }
+    }
+
     /// Asks for the folder that holds the other parts of a split archive.
     private func chooseGrantFolder() {
         importPurpose = .grantFolder
@@ -258,50 +304,21 @@ struct FolderScreen: View {
     }
 
     @ViewBuilder private var content: some View {
-        if state.model != nil {
+        if let model = state.model {
             let items = items
-            List(selection: $state.selection) {
-                // No `onInsert`: it gives the list's UICollectionView a drop delegate of its own, which
-                // took every drop over the list and didn't add a drop from Files on the iPad. Rows
-                // (`row(for:)`) and the list's own area (`.archiveDropTarget` below) take them instead.
-                ForEach(items) { item in
-                    row(for: item)
-                }
-            }
-            .overlay {
-                if items.isEmpty {
-                    if state.searchText.isEmpty {
-                        ContentUnavailableView("No Items", systemImage: "doc.zipper",
-                                               description: state.canEdit
-                                                   ? Text("Tap ＋ or drop files here to add them.") : nil)
-                    } else {
-                        ContentUnavailableView.search(text: state.searchText)
-                    }
-                }
-            }
-            // An empty level: a full-size, hit-testable layer above the list and its empty state takes
-            // its drops, through the same gates (`acceptDrop`); the first drop into a new archive went in
-            // through it on the iPad. Only while empty, so rows keep their own targets (every row takes
-            // drops: `ScreenState.dropDirectory(forRow:in:)`). A long press on it shows ＋'s Paste.
-            .overlay {
-                if items.isEmpty {
-                    Color.clear
-                        .contentShape(Rectangle())
-                        .archiveEmptySpaceMenu(state, folder: path)
-                        .archiveDropTarget(state, directory: path)
-                }
-            }
-            // A level that lists rows: a layer over the space below the lowest row takes its drops,
-            // into this level; the list itself refuses them there on the iPad (`ArchiveRowBottoms`).
-            .overlay {
-                if !items.isEmpty {
-                    ArchiveDropLayerBelowRows(state: state, directory: path, rowBottoms: rowBottoms)
-                }
-            }
-            // The whole level, into the folder on screen, around the rows' own targets. UIKit hands
-            // each drop to one target only (the innermost that takes it), so a drop never adds twice.
-            // The space below the rows and an empty level drop through the layers above instead.
-            .archiveDropTarget(state, directory: path)
+            ArchiveListView(state: state, path: path,
+                            rows: listRows.rows(items, of: model, path: path, searchText: state.searchText,
+                                                order: sortOrder) {
+                                ArchiveListRow(item: $0, detail: state.rowDetail(for: $0),
+                                               spokenDetail: state.rowSpokenDetail(for: $0))
+                            },
+                            isSelecting: state.isSelecting, selection: state.selection, canEdit: state.canEdit,
+                            emptyState: .forLevel(rowCount: items.count, searchText: state.searchText,
+                                                  canEdit: state.canEdit),
+                            extractTo: { chooseExtractionFolder(for: $0) }, shareRequest: state.shareRequest)
+                // Under the bars, as a List's rows scroll, but not under the keyboard: the collection
+                // view doesn't inset for it, so the search's last results would sit behind it.
+                .ignoresSafeArea(.container)
         } else if let volumeError = state.volumeError {
             ContentUnavailableView {
                 Label(volumeError.errorDescription ?? "", systemImage: "square.stack.3d.up.slash")
@@ -325,86 +342,6 @@ struct FolderScreen: View {
         }
     }
 
-    private func row(for item: ArchiveItem) -> some View {
-        rowContent(for: item)
-            .swipeActions {
-                if state.canEdit {
-                    deleteButton(for: item)
-                }
-            }
-            .contextMenu {
-                // Off while Extract's conflict questions are open: each brings up a sheet. Extract also
-                // while another operation runs (`ScreenState.canExtract`).
-                Group {
-                    if !item.isDirectory {
-                        Button("Preview", systemImage: "eye") {
-                            Task { await state.preview(item.path) }
-                        }
-                    }
-                    Button("Extract Here", systemImage: "arrow.down.doc") {
-                        Task { await state.extractHere([item.path]) }
-                    }
-                    .disabled(!state.canExtractHere([item.path]))
-                    Button("Extract To…", systemImage: "folder") {
-                        chooseExtractionFolder(for: [item.path])
-                    }
-                    .disabled(!state.canExtract)
-                    Button("Share", systemImage: "square.and.arrow.up") {
-                        share([item.path], from: .row(item.path))
-                    }
-                    // Extracts the item under the progress sheet: read-only archives too.
-                    Button("Copy", systemImage: "doc.on.doc") {
-                        Task { await state.copy([item.path]) }
-                    }
-                    .disabled(!state.canCopy([item.path]))
-                }
-                .disabled(!state.allowsPresenting)
-                if state.canEdit {
-                    Divider()
-                    Button("Rename", systemImage: "pencil") {
-                        state.beginRename(item.path)
-                    }
-                    .disabled(!state.allowsEditing)
-                    Button("Move…", systemImage: "folder") {
-                        state.beginMove([item.path])
-                    }
-                    .disabled(!state.canAdd)
-                    Button("Cut", systemImage: "scissors") {
-                        state.cut([item.path])
-                    }
-                    .disabled(!state.canCut([item.path]))
-                    deleteButton(for: item)
-                }
-            }
-            // A long press without moving still opens the context menu; moving drags.
-            .archiveDragSource(state, path: item.path)
-            // Every row takes drops, as the empty level's layer does: a folder row into the folder
-            // (and shows it), a file row into this level; around them, the list's own area.
-            .archiveDropTarget(state, directory: state.dropDirectory(forRow: item, in: path),
-                               highlightsRow: item.isDirectory)
-            .archiveRowBottom(item.id, in: rowBottoms)
-            .popover(isPresented: sharePresented(from: .row(item.path))) {
-                shareSheet
-            }
-    }
-
-    /// A folder opens; a file opens in the preview. In Select mode a tap selects instead.
-    private func rowContent(for item: ArchiveItem) -> some View {
-        Button {
-            guard !state.isSelecting else { return }
-            if item.isDirectory {
-                state.openFolder?(item.path)
-            } else {
-                Task { await state.preview(item.path) }
-            }
-        } label: {
-            EntryRow(item: item, detail: state.rowDetail(for: item),
-                     spokenDetail: state.rowSpokenDetail(for: item))
-        }
-        .foregroundStyle(.primary)
-        .accessibilityIdentifier(item.path)
-    }
-
     /// The share sheet for `state.shareRequest`.
     @ViewBuilder private var shareSheet: some View {
         if let request = state.shareRequest {
@@ -422,14 +359,14 @@ struct FolderScreen: View {
                 set: { if !$0, state.shareRequest?.anchor == anchor { state.shareRequest = nil } })
     }
 
-    private func deleteButton(for item: ArchiveItem) -> some View {
-        Button("Delete", systemImage: "trash", role: .destructive) {
-            state.delete([item.path])
-        }
-        .disabled(!state.allowsEditing)
-    }
-
     @ToolbarContentBuilder private var toolbar: some ToolbarContent {
+        // A nested archive (#6) is full screen over its parent: Done, at its root, in place of Back.
+        if isRoot && state.isNestedCopy {
+            ToolbarItem(placement: .topBarLeading) {
+                Button("Done") { state.requestDone() }
+                    .accessibilityIdentifier("nestedDone")
+            }
+        }
         if state.canEdit {
             ToolbarItemGroup(placement: .bottomBar) {
                 Menu("Add", systemImage: "plus") {
@@ -443,10 +380,12 @@ struct FolderScreen: View {
                     Button("New Folder", systemImage: "folder.badge.plus") {
                         state.newFolder(in: path)
                     }
-                    // Into the folder on screen; reading the pasteboard may bring the system's paste prompt.
-                    // A long press on the list's empty space has it too (`ArchiveEmptySpaceMenu`).
-                    Button("Paste", systemImage: "doc.on.clipboard") {
-                        state.startPaste(into: path)
+                    // Into the folder on screen. The system paste control: the system hands the items over,
+                    // with no paste prompt. A long press on the list's empty space has Paste too
+                    // (`ArchiveEmptySpaceMenu`).
+                    PasteButton(supportedContentTypes: ScreenState.pasteContentTypes) { providers in
+                        nonisolated(unsafe) let given = providers
+                        Task { @MainActor in state.startPaste(given, into: path) }
                     }
                     .disabled(!state.canPaste)
                 }
@@ -544,6 +483,9 @@ struct FolderScreen: View {
             .sheet(item: moveRequest, onDismiss: { state.moveSheetDidDismiss() }) { request in
                 MoveSheet(state: state, request: request)
             }
+            // Test Archive's result or password sheet, once the progress sheet has gone.
+            .modifier(ArchiveTestSheetPresenter(state: state, isVisible: isVisible,
+                                                chooseUndamagedFolder: chooseUndamagedExtractionFolder))
             .photosPicker(isPresented: $isPickingPhotos, selection: $pickedPhotos,
                           matching: .any(of: [.images, .videos]), preferredItemEncoding: .current)
     }
@@ -583,6 +525,36 @@ struct FolderScreen: View {
     /// on screen. Dismissal comes from the state, so the setter does nothing.
     private func presented(_ condition: Bool) -> Binding<Bool> {
         Binding(get: { isVisible && condition }, set: { _ in })
+    }
+}
+
+/// A nested archive's Done (or ⌘W) with unsaved edits (#6, `ScreenState.requestDone`): Save…,
+/// Don't Save, Cancel.
+private struct DoneAlert: ViewModifier {
+    let state: ScreenState
+    let isPresented: Binding<Bool>
+
+    func body(content: Content) -> some View {
+        content.alert(title, isPresented: isPresented) {
+            Button(String(localized: "Save…",
+                          comment: "Button in the alert shown by Done on an archive opened from inside another archive: saves a copy of it elsewhere (asks where), then closes it. Verb.")) {
+                state.doneAlertSave()
+            }
+            Button(String(localized: "Don't Save",
+                          comment: "Button in the alert shown by Done on an archive opened from inside another archive: closes it and drops the unsaved edits. Destructive."),
+                   role: .destructive) {
+                state.doneAlertDiscard()
+            }
+            Button("Cancel", role: .cancel) { state.doneAlertCancel() }
+        } message: {
+            Text("Your changes will be lost if you don't save them.",
+                 comment: "Message of the alert shown by Done on an archive opened from inside another archive, when it has unsaved edits.")
+        }
+    }
+
+    private var title: String {
+        String(localized: "Do you want to save the changes made to “\(state.name)”?",
+               comment: "Title of the alert shown by Done (or Close, ⌘W) on an archive opened from inside another archive, when it has unsaved edits. %@ = the inner archive's file name.")
     }
 }
 
@@ -738,12 +710,58 @@ private struct MacMetadataQuestionAlert: ViewModifier {
     }
 }
 
+/// The question Save asks before writing over the original when the setting is Ask: Test and Save, Save Without
+/// Testing, or Always Test (an iOS alert has no "Don't ask again" box; the Save options sheet changes it back).
+private struct TestBeforeReplaceAlert: ViewModifier {
+    let state: ScreenState
+    let isPresented: Binding<Bool>
+
+    func body(content: Content) -> some View {
+        content.alert(String(localized: "Test “\(state.name)” before replacing it?",
+                             comment: "Alert before a save replaces the original archive. %@ = the archive's name."),
+                      isPresented: isPresented) {
+            Button {
+                answer(.test)
+            } label: {
+                Text("Test and Save", comment: "Alert before a save replaces the original archive: the default button. Tests the original, then saves if it has no damage.")
+            }
+            .keyboardShortcut(.defaultAction)
+            .accessibilityIdentifier("testBeforeReplaceTest")
+            Button {
+                answer(.saveWithoutTesting)
+            } label: {
+                Text("Save Without Testing", comment: "Alert before a save replaces the original archive: saves at once.")
+            }
+            .accessibilityIdentifier("testBeforeReplaceSave")
+            Button {
+                answer(.alwaysTest)
+            } label: {
+                Text("Always Test", comment: "Alert before a save replaces the original archive: tests the original now and before every later save, then saves if it has no damage. Also a choice of the “Before replacing an archive” picker.")
+            }
+            .accessibilityIdentifier("testBeforeReplaceAlways")
+            Button("Cancel", role: .cancel) { state.cancelTestBeforeReplaceQuestion() }
+                .accessibilityIdentifier("testBeforeReplaceCancel")
+        } message: {
+            Text("Saving writes the archive again; items in a damaged original that can’t be read would be lost.",
+                 comment: "Alert before a save replaces the original archive: why to test it first.")
+        }
+    }
+
+    /// Taken in the button's action, as the Mac metadata answer is, so the alert can't show again first.
+    private func answer(_ answer: ScreenState.TestBeforeReplaceAnswer) {
+        guard let testing = state.takeTestBeforeReplaceAnswer(answer) else { return }
+        Task { await state.saveAfterTestBeforeReplaceAnswer(testing: testing) }
+    }
+}
+
 /// What the Files picker is choosing.
 private enum ImportPurpose: Equatable {
     /// Files and folders to add.
     case add
     /// The folder to extract these paths (nil: everything) into.
     case extract([String]?)
+    /// The folder for Extract Undamaged Items… (`ScreenState.archiveTest.undamagedExtraction`).
+    case extractUndamaged
     /// The folder that holds the other parts of a split archive.
     case grantFolder
     /// Extract Here's folder: the archive's (kept as a grant), or any after a read-only error.

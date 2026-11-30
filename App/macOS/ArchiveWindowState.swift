@@ -56,6 +56,12 @@ final class ArchiveWindowState {
     /// Finder name order by default.
     var sortOrder: [KeyPathComparator<ArchiveItem>] = [KeyPathComparator(\.name, comparator: .localizedStandard)]
     var progress: OperationProgress?
+    /// An operation runs whose progress sheet shows only once it runs past a delay (`ArchiveActions`' nested
+    /// archive open), set from its start: nothing else starts before the sheet is up either.
+    var isAwaitingProgress = false
+    /// An operation runs: its progress sheet is up, or it waits for its delay (`isAwaitingProgress`). The checks
+    /// that keep operations apart ask here; `progress` alone says whether the sheet shows.
+    var isBusy: Bool { progress != nil || isAwaitingProgress }
     /// The Move To… sheet's folders while it is up (`ArchiveActions.beginMoveTo`); setting nil closes it.
     var moveTo: MoveToFolders?
     /// The item the preview shows: one of `previewEntries`' URLs. nil when no preview shows;
@@ -68,6 +74,9 @@ final class ArchiveWindowState {
     var fileSize: Int64?
     /// The document has unsaved changes (`isDocumentEdited`), for the window subtitle.
     var isEdited = false
+    /// The archive an inner archive's untitled copy came out of (`ArchiveDocument.nestedOrigin`), for the window
+    /// subtitle ("— in “outer.zip”"); nil once it is saved to a file of its own.
+    var nestedParentName: String?
     /// What the Info popover (File > Get Info, the toolbar's Info button, the footer's Comment button) points at
     /// while it is open; nil when it is closed. Closing or moving it ends the comment's typing undo step: SwiftUI
     /// doesn't call `onDisappear` for a macOS popover's content, the closes (Get Info again; a click outside, Esc or

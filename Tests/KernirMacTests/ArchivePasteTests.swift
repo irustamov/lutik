@@ -36,6 +36,54 @@ import Foundation
         #expect(ArchiveClipboard.typeIdentifier == "com.kernir.app.archive-items")
     }
 
+    /// The names Copy exported the files under travel with the item; a payload without them (an older Lutik,
+    /// a Mac Copy, a Cut) decodes with none.
+    @Test func exportedNamesRoundTrip() throws {
+        var clipboard = copy(["docs/a.txt", "link", "other/b.txt"])
+        clipboard.names = ["a.txt", "b.txt"]
+        let decoded = try #require(ArchiveClipboard.decoded(clipboard.encoded()))
+        #expect(decoded == clipboard)
+        #expect(decoded.names == ["a.txt", "b.txt"])
+        // An older payload has no "names" key: the new one has it here, and without it the paths still decode.
+        var plist = try #require(PropertyListSerialization.propertyList(from: clipboard.encoded(), format: nil)
+            as? [String: Any])
+        #expect(plist["names"] as? [String] == ["a.txt", "b.txt"])
+        plist["names"] = nil
+        let old = try PropertyListSerialization.data(fromPropertyList: plist, format: .binary, options: 0)
+        let oldDecoded = try #require(ArchiveClipboard.decoded(old))
+        #expect(oldDecoded.names == [])
+        #expect(oldDecoded.paths == clipboard.paths)
+    }
+
+    /// No names, no key: the payload an older Lutik reads is the one it always read, and a reader that knows only
+    /// version, source, operation and paths decodes it (an unknown key would be ignored too, but it isn't there).
+    @Test func payloadWithoutNamesHasNoKeyAndDecodesInAnOlderReader() throws {
+        let clipboard = copy(["docs"])
+        let encoded = clipboard.encoded()
+        let plist = try #require(PropertyListSerialization.propertyList(from: encoded, format: nil) as? [String: Any])
+        #expect(plist["names"] == nil)
+
+        struct OlderPayload: Decodable {
+            var version: Int
+            var source: UUID
+            var operation: ArchiveClipboard.Operation
+            var paths: [String]
+        }
+        let older = try PropertyListDecoder().decode(OlderPayload.self, from: encoded)
+        #expect(older.version == 1)
+        #expect(older.source == Self.here)
+        #expect(older.operation == .copy)
+        #expect(older.paths == ["docs"])
+
+        // A payload that HAS names: "names" is a key the older reader doesn't know, and it must still decode.
+        var named = copy(["docs/a.txt", "docs/b.txt"])
+        named.names = ["a.txt", "b.txt"]
+        let olderNamed = try PropertyListDecoder().decode(OlderPayload.self, from: named.encoded())
+        #expect(olderNamed.version == 1)
+        #expect(olderNamed.operation == .copy)
+        #expect(olderNamed.paths == named.paths)
+    }
+
     @Test func garbageDecodesNil() throws {
         #expect(ArchiveClipboard.decoded(Data()) == nil)
         #expect(ArchiveClipboard.decoded(Data("not a plist".utf8)) == nil)

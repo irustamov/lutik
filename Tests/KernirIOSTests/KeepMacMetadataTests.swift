@@ -299,6 +299,7 @@ import UIKit
         let fake = Self.finderEngine()
         let doc = makeDocument(fake, test)
         let state = ScreenState(document: doc)
+        test.neverTestBeforeReplacing(state)
         _ = try await openWithRemoval(doc)
 
         await state.save()
@@ -323,6 +324,7 @@ import UIKit
         let fake = Self.finderEngine()
         let doc = makeDocument(fake, test)
         let state = ScreenState(document: doc)
+        test.neverTestBeforeReplacing(state)
         _ = try await openWithRemoval(doc)
         await state.save()
         await state.answerMacMetadataQuestion(remove: remove)
@@ -353,6 +355,7 @@ import UIKit
         let fake = Self.finderEngine()
         let doc = makeDocument(fake, test)
         let state = ScreenState(document: doc)
+        test.neverTestBeforeReplacing(state)
         _ = try await openWithRemoval(doc)
 
         await state.save()

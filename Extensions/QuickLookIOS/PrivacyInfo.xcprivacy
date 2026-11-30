@@ -20,6 +20,15 @@
 				<string>C617.1</string>
 			</array>
 		</dict>
+		<!-- statfs and volumeAvailableCapacityForImportantUsage in KernirCore's PreviewExtraction: the free space is checked before a nested preview writes an entry to a temporary file. -->
+		<dict>
+			<key>NSPrivacyAccessedAPIType</key>
+			<string>NSPrivacyAccessedAPICategoryDiskSpace</string>
+			<key>NSPrivacyAccessedAPITypeReasons</key>
+			<array>
+				<string>E174.1</string>
+			</array>
+		</dict>
 	</array>
 </dict>
 </plist>

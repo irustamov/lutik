@@ -140,6 +140,20 @@ struct OpenedFilesTests {
             temporaryDirectory: URL(fileURLWithPath: "/private/var/folders/ab/xyz", isDirectory: true)))
     }
 
+    /// Open With copies live in `OpenedFiles.openWithFolder` (#3 slice 7), outside the temporary folder: they stay
+    /// out of Open Recent too, and a drop of one on an archive window adds nothing, as before.
+    @Test func openWithCopiesAreOwnTemporaryFiles() {
+        let openWith = URL(fileURLWithPath: "/private/var/folders/ab/xyz/C/app/Kernir-OpenWith", isDirectory: true)
+        let copy = openWith.appendingPathComponent("Kernir-\(UUID().uuidString)/dot.png")
+        #expect(KernirDocumentController.isTemporary(copy, openWithFolder: openWith))
+        #expect(!KernirDocumentController.isTemporary(copy, openWithFolder: nil))
+        #expect(!KernirDocumentController.isTemporary(openWith, openWithFolder: openWith))
+        #expect(ArchiveActions.isOwnTemporaryFile(copy, openWithFolder: openWith))
+        #expect(!ArchiveActions.isOwnTemporaryFile(openWith.appendingPathComponent("other/dot.png"),
+                                                    openWithFolder: openWith))
+        #expect(!ArchiveActions.isOwnTemporaryFile(copy, openWithFolder: nil))
+    }
+
     /// A path that doesn't exist (a copy already deleted) can't be resolved: /var, /tmp and /etc
     /// still match /private/… either way round.
     @Test(arguments: ["/var/folders/ab/xyz/T", "/tmp/xyz", "/etc/xyz"])

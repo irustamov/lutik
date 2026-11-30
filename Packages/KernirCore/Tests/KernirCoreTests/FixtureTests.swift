@@ -63,6 +63,11 @@ struct Fixture: Decodable, Sendable, CustomTestStringConvertible {
     let openWithWrongPassword: String?
     let extractWithWrongPassword: String?
     let extractExpect: String?
+    /// Expected `test(progress:)` after open(password:): "ok", "damaged", "notChecked" or the ArchiveError case
+    /// thrown; nil when unasserted.
+    let test: String?
+    /// Entry path -> ArchiveError case of each failure row of the report (exact when present).
+    let testFailures: [String: String]?
     let mtime: Double?
     let entriesComplete: Bool
     let entryCount: Int?
@@ -403,6 +408,73 @@ struct FixtureTests {
                 if let url { try? FileManager.default.removeItem(at: url) }
                 #expect(matches(result, "corrupted"), "\(entry.path): expected corrupted, got \(result)")
             }
+        }
+    }
+
+    /// Test Archive, per the manifest's `test`: "ok" is a clean report; "damaged" has failures and reached every
+    /// entry; "notChecked" has failures and entries never reached; any other value is the ArchiveError case that
+    /// open(password:) or test throws. `testFailures` pins the failing paths and their errors exactly.
+    @Test(arguments: Corpus.fixtures.filter { $0.test != nil })
+    func testArchive(_ fixture: Fixture) async {
+        let expected = fixture.test ?? ""
+        let reports = ["ok", "damaged", "notChecked"]
+        await checking(fixture) {
+            var report: ArchiveTestReport?
+            var listed: [ArchiveEntry] = []
+            let result = await outcome {
+                let reader = try await Archive.open(at: fixture.url, password: fixture.password)
+                listed = reader.entries
+                report = try await reader.test(progress: nil)
+            }
+            guard let report else {
+                #expect(!reports.contains(expected) && matches(result, expected, format: fixture.format),
+                        "test: expected \(expected), got \(result)")
+                return
+            }
+            switch expected {
+            case "ok":
+                #expect(report.isClean, "test: expected a clean report, got \(report)")
+            case "damaged":
+                #expect(!report.failures.isEmpty && report.notChecked.isEmpty,
+                        "test: expected failures with every entry reached, got \(report)")
+            case "notChecked":
+                #expect(!report.failures.isEmpty && !report.notChecked.isEmpty,
+                        "test: expected failures and not-checked entries, got \(report)")
+            default:
+                Issue.record("test: expected \(expected), got \(report)")
+            }
+            if let want = fixture.testFailures {
+                let got = report.failures.map { ($0.path, testCaseName($0.error)) }
+                #expect(Dictionary(got, uniquingKeysWith: { a, _ in a }) == want && got.count == want.count,
+                        "test failures: expected \(want), got \(got)")
+            }
+            // Coverage sanity: the format's own checks, and every path is a listed non-directory, counted once.
+            #expect(report.coverage == testCoverage(fixture.format), "coverage \(report.coverage) for \(fixture.format ?? "nil")")
+            let files = Set(listed.filter { !$0.isDirectory }.map(\.path))
+            #expect(report.affectedPaths.isSubset(of: files), "unlisted: \(report.affectedPaths.subtracting(files).sorted())")
+            #expect(report.checkedCount + report.affectedPaths.count <= files.count,
+                    "checked \(report.checkedCount) + affected \(report.affectedPaths.count) > \(files.count) files")
+            #expect(Set(report.notChecked).isDisjoint(with: report.failures.flatMap { [$0.path] + $0.sameBlockPaths }),
+                    "a path is both failed and not checked")
+            if expected == "ok" {
+                #expect(report.checkedCount > 0 || fixture.fileEntries.isEmpty, "nothing checked")
+                // A complete listing: every regular file (not a directory or symlink; a hardlink is one) was read.
+                if fixture.entriesComplete && fixture.extractExpect == nil {
+                    let regular = fixture.entries.filter { !$0.dir && $0.symlink == nil }.count
+                    #expect(report.checkedCount == regular, "checked \(report.checkedCount) of \(regular) regular files")
+                }
+            }
+        }
+    }
+
+    func testCaseName(_ error: ArchiveError) -> String { String(String(describing: error).prefix { $0 != "(" }) }
+
+    /// Independent of the engine's table: what each format's own checks cover.
+    func testCoverage(_ format: String?) -> ArchiveIntegrityCoverage {
+        switch format {
+        case "tar": .headersOnly
+        case "iso", "cpio": ArchiveIntegrityCoverage.none
+        default: .dataChecksums
         }
     }
 

@@ -8,13 +8,18 @@ No subscription, no in-app purchases, no ads, no account. Open source under the 
 What you can do
 - Browse an archive folder by folder, with the size of each file. Sort by name, date, size or kind, and search.
 - Preview any file inside an archive without extracting it first, and swipe to the next one.
-- Add files with the plus button.
+- Mark up an image or PDF in the preview, and the change goes back into the archive.
+- Add files with the plus button, or paste them.
+- Drag files onto a folder inside an archive.
 - Remove and rename files, and make new folders inside an archive.
 - Extract the selection, or everything, to a folder you choose or right next to the archive.
 - On iPad, drag files out of an archive into Files.
+- Tap an archive inside an archive to open it. On iPad, open it in a new window.
 - Create a new archive and add files to it.
 - Read and edit the comment of a ZIP archive.
 - Save changes back in place, and undo what you changed.
+- Check an archive for damage with Test Archive, and get the good files out of a damaged one with Extract Undamaged Items.
+- See the SHA-256 checksum of an archive in Info.
 
 Formats
 - Read: ZIP, 7z, TAR, GZ, BZ2, XZ, ISO and RAR, including multi-part RAR and split ZIP sets.

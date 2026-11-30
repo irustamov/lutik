@@ -298,7 +298,7 @@ import KernirCore
         ], in: world))
         defer { model.removeTemporaryFiles() }
 
-        let url = try await model.localFileURL(for: "d")
+        let url = try await model.localFileURL(for: "d", purpose: .preview)
 
         #expect(try links(in: url) == ["cur": "A"])
         #expect(try String(decoding: Data(contentsOf: url.appendingPathComponent("cur/f")), as: UTF8.self) == "F")
@@ -316,7 +316,7 @@ import KernirCore
         #expect(model.rename("photo.jpg", to: "cat.jpg") == .success("cat.jpg"))
 
         await #expect(throws: ExportedLinksError(names: ["cat.jpg"])) {
-            try await model.localFileURL(for: "cat.jpg")
+            try await model.localFileURL(for: "cat.jpg", purpose: .preview)
         }
         try expectOutsideUntouched(world)
     }
@@ -329,7 +329,7 @@ import KernirCore
         defer { model.removeTemporaryFiles() }
         #expect(model.rename("l", to: "m") == .success("m"))
 
-        let url = try await model.localFileURL(for: "m")
+        let url = try await model.localFileURL(for: "m", purpose: .preview)
 
         #expect(url.lastPathComponent == "m")
         var status = stat()

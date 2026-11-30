@@ -83,6 +83,10 @@ private struct SlowReader: ArchiveReading {
         return try await base.extractToTemporaryFile(path)
     }
 
+    func test(progress: ArchiveProgressHandler?) async throws -> ArchiveTestReport {
+        try await base.test(progress: progress)
+    }
+
     private func wait() async throws {
         do {
             try await Task.sleep(for: delay)

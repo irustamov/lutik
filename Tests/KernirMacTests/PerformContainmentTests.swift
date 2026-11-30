@@ -160,7 +160,7 @@ struct PerformContainmentTests {
                 defer { model.removeTemporaryFiles() }
                 var firstError: (any Error)?
                 for path in paths ?? model.items.map(\.path) {
-                    do { _ = try await model.localFileURL(for: path) } catch { firstError = firstError ?? error }
+                    do { _ = try await model.localFileURL(for: path, purpose: .preview) } catch { firstError = firstError ?? error }
                 }
                 if let firstError { throw firstError }
             case .extractHere:

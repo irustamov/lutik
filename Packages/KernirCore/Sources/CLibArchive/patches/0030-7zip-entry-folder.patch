@@ -1,0 +1,66 @@
+Kernir patch 0030: kernir_read_7zip_entry_folder, the 7z folder of the current header's data
+
+Upstream: libarchive 3.8.10, libarchive/archive_read_support_format_7zip.c (a new accessor at the end of the
+file) and Kernir's include/kernir_names.h. Applies on top of 0001-0029.
+
+libarchive does not say which 7z entries share a folder (the unit of solid compression), so Kernir's integrity
+test folded any back-to-back equal CRC damage into one row, in a non-solid 7z too, and a later damaged folder
+into an earlier folder's row. kernir_read_7zip_entry_folder returns the current header's folderIndex (from 0, in
+archive order); -1 for a header with no data in a folder (an empty file, a directory: folderIndex is SIZE_MAX),
+before the first header, after the last one (read_header moves zip->entry one past the array before it returns
+EOF, so the pointer is bounds-checked), and for a handle not reading 7zip. It reads state only; reading is
+unchanged.
+
+Apply from Sources/CLibArchive: patch -p1 < patches/0030-7zip-entry-folder.patch
+
+--- a/libarchive/archive_read_support_format_7zip.c
++++ b/libarchive/archive_read_support_format_7zip.c
+@@ -62,6 +62,7 @@
+ #include "archive_time_private.h"
+ #include "archive_endian.h"
+ #include "kernir_7zaes.h" /* Kernir patch 0004 */
++#include "kernir_names.h" /* Kernir patch 0030 */
+ 
+ 
+ 
+@@ -5731,3 +5732,27 @@
+ 
+ 	return (ret);
+ }
++
++/* Kernir patch 0030: the folder of the current header's data. */
++int64_t
++kernir_read_7zip_entry_folder(struct archive *_a)
++{
++	struct archive_read *a = (struct archive_read *)_a;
++	struct _7zip *zip;
++
++	if (_a == NULL || _a->magic != ARCHIVE_READ_MAGIC ||
++	    a->format == NULL ||
++	    a->format->read_header != archive_read_format_7zip_read_header)
++		return (-1);
++	zip = (struct _7zip *)a->format->data;
++	/* Before the first header, and past the last one (read_header
++	 * moves zip->entry one past the array before it returns EOF). */
++	if (zip->entries == NULL || zip->entry == NULL ||
++	    zip->entry < zip->entries ||
++	    (size_t)(zip->entry - zip->entries) >= zip->numFiles)
++		return (-1);
++	/* No data stream: an empty file or a directory (SIZE_MAX). */
++	if (zip->entry->folderIndex >= zip->si.ci.numFolders)
++		return (-1);
++	return ((int64_t)zip->entry->folderIndex);
++}
+--- a/include/kernir_names.h
++++ b/include/kernir_names.h
+@@ -76,4 +76,10 @@
+    each and to max(names_bytes, name_bytes_per_entry × the records so far) in all; the continuation-area (CE) bytes
+    each record parses are held to that allowance plus the bytes of the image read so far, as a total of their own. */
+ 
++/* Kernir patch 0030 (patches/0030-7zip-entry-folder.patch, archive_read_support_format_7zip.c): the index of the 7z
++   folder (the unit of solid compression) holding the current header's data, from 0 in archive order. -1 when the
++   header has no data in a folder (an empty file or a directory), before the first header or after the last, and
++   when the archive is not being read as 7zip. Valid after a header read that fails too (the entry it was reading). */
++int64_t kernir_read_7zip_entry_folder(struct archive *a);
++
+ #endif

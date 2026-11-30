@@ -515,6 +515,15 @@ import KernirCore
         #expect(DroppedItem.name(suggested: nil, received: URL(fileURLWithPath: "/tmp/x/c.txt")) == "c.txt")
     }
 
+    /// An exact name (Paste's default "Pasted Item") takes no extension from the received file; the others do.
+    @Test func droppedItemExactNameTakesNoReceivedExtension() {
+        let received = URL(fileURLWithPath: "/tmp/x/0A1B2C.data")
+        #expect(DroppedItem.name(suggested: "Pasted Item", received: received, exact: true) == "Pasted Item")
+        #expect(DroppedItem.name(suggested: "Pasted Item", received: received) == "Pasted Item.data")
+        #expect(DroppedItem.name(suggested: "Pasted Item.pdf", received: received, exact: true) == "Pasted Item.pdf")
+        #expect(DroppedItem.name(suggested: nil, received: received, exact: true) == "0A1B2C.data")
+    }
+
     /// An item that offers no file is left out and the user told; the rest is added.
     @Test func droppedItemWithoutFileIsReported() async throws {
         let state = try await open()
@@ -592,6 +601,70 @@ import KernirCore
         #expect(!beside.contains { $0.unicodeScalars.elementsEqual(tail.unicodeScalars) })
     }
 
+    /// Image data another app put on the pasteboard whose file doesn't load ("Cannot load representation of
+    /// type public.jpeg") loads as data: a named one keeps its name, unnamed ones are named as Paste names
+    /// them ("Image" with the type's extension), numbered within the drop.
+    @Test func droppedImageDataLoadsWhenFileFails() async throws {
+        let jpeg = Data([0xFF, 0xD8, 0xFF, 0xE0, 1, 2, 3])
+        let providers = [DataOnlyProvider(type: UTType.jpeg.identifier, data: jpeg),
+                         DataOnlyProvider(type: UTType.jpeg.identifier, data: jpeg),
+                         DataOnlyProvider(type: UTType.jpeg.identifier, data: jpeg)]
+        providers[2].suggestedName = "Photo"
+        let items = DroppedItems(providers)
+        defer { items.discard() }
+        #expect(items.skipped == 0)
+
+        let urls = try await items.urls()
+
+        #expect(ScreenState.pastedImageName(UTType.jpeg.identifier) == "Image.jpeg")
+        #expect(urls.map(\.lastPathComponent) == ["Image.jpeg", "Image 2.jpeg", "Photo.jpeg"])
+        for url in urls { #expect(FileManager.default.contents(atPath: url.path) == jpeg) }
+        #expect(providers.allSatisfy { $0.dataLoads == 1 })
+    }
+
+    /// A file load that was cancelled doesn't fall back to the data: the item fails, nothing more loads.
+    @Test func droppedImageCancelledLoadSkipsData() async throws {
+        let provider = DataOnlyProvider(type: UTType.jpeg.identifier, data: Data([1]),
+                                        fileError: CocoaError(.userCancelled))
+        let item = DroppedItem(provider, type: UTType.jpeg.identifier)
+        defer { item.discard() }
+
+        await #expect(throws: (any Error).self) { try await item.url() }
+        #expect(provider.dataLoads == 0)
+    }
+
+    /// A load that starts after `discard` (the data fallback racing it) is cancelled at once; one that starts
+    /// on a live item is held for `discard` to cancel, and a file load keeps the data fallback's.
+    ///
+    /// Drives `track` directly: the real race (the completion's `result == nil` check against `loadData` in
+    /// `init`, with `discard` landing between) can't be made to happen on demand, so a test of it would be
+    /// non-deterministic.
+    @Test func droppedItemCancelsALoadStartedAfterDiscard() async throws {
+        // A file that never arrives: the item stays live until discarded.
+        func stuck() -> DroppedItem {
+            let provider = NSItemProvider()
+            provider.registerFileRepresentation(forTypeIdentifier: UTType.jpeg.identifier, fileOptions: [],
+                                                visibility: .all) { _ in Progress(totalUnitCount: 1) }
+            return DroppedItem(provider, type: UTType.jpeg.identifier)
+        }
+        let discarded = stuck()
+        discarded.discard()
+        let late = Progress(totalUnitCount: 1)
+        discarded.track(late)
+        #expect(late.isCancelled)
+
+        let live = stuck()
+        let first = Progress(totalUnitCount: 1)
+        let second = Progress(totalUnitCount: 1)
+        live.track(first)
+        #expect(!first.isCancelled)
+        live.track(second, keepingStarted: true)
+        #expect(!second.isCancelled)
+        live.discard()
+        #expect(first.isCancelled)
+        #expect(!second.isCancelled)
+    }
+
     /// A link or a text snippet isn't a file: it is skipped, and the files dropped with it are added.
     @Test func droppedLinkIsSkippedAndFilesAreAdded() async throws {
         let state = try await open()
@@ -645,8 +718,8 @@ import KernirCore
         }
     }
 
-    /// While a drag from another app (Files) hovers, SwiftUI hands out no item providers (they are
-    /// valid only in `performDrop`): the proposal goes by the types the drag offers, so a zip, a
+    /// While a drag with no item providers yet (from another app, Files) hovers, the proposal goes
+    /// by the types the drag offers, so a zip, a
     /// photo or a folder from Files is copied, not refused.
     @Test func hoveringDropFromAnotherAppIsCopied() async throws {
         let state = try await open()
@@ -716,8 +789,8 @@ import KernirCore
         await rar.document.closeOnMain()
     }
 
-    /// An empty folder (or a new, empty archive) has no row to drop on: the layer
-    /// over its empty state drops through `FolderDropDelegate`, i.e. `acceptDrop` on the same gates.
+    /// An empty folder (or a new, empty archive) has no row to drop on: the
+    /// list's empty area drops into the level, i.e. `acceptDrop` on the same gates.
     @Test func dropIntoAnEmptyFolderIsAccepted() async throws {
         let state = try await open(reader: FakeReader(entries: []))
         let model = try #require(state.model)
@@ -734,12 +807,12 @@ import KernirCore
     }
 
     /// The tests from here on (`acceptDrop`, `dropDirectory(forRow:in:)` called directly) cover the target-directory
-    /// logic only, not UIKit's routing of a drop to a row's or the List's `.onDrop`; that routing is covered by
-    /// the device check and `DragDropUITests`.
+    /// logic only, not UIKit's routing of a drop to a row or the list's empty area (`ArchiveListController`);
+    /// `ArchiveListTests`, the device check and `DragDropUITests` cover that routing.
     ///
-    /// The iPad bug: the first drop into an empty archive went in through the layer over its empty
+    /// The iPad bug: the first drop into an empty archive went in through the SwiftUI List's layer over its empty
     /// state, which goes once that item is listed; later drops then had only the list's `onInsert`
-    /// (removed) and didn't go in. Every row takes a drop now, through the same delegate as that layer: a
+    /// (removed) and didn't go in. Every row takes a drop now, through the same gates as the empty level: a
     /// folder row into itself, a file row into the level it is listed in. The second and third
     /// drop, on the first item's row, go in, from Files (no providers while hovering) as well.
     @Test func dropsAfterTheFirstIntoAnEmptyRootGoIn() async throws {
@@ -764,8 +837,8 @@ import KernirCore
         await state.document.closeOnMain()
     }
 
-    /// The space below the rows of a level that lists items (its layer, `ArchiveDropLayerBelowRows`) drops into
-    /// the folder on screen, through `FolderDropDelegate` like the rows: each drop adds its file
+    /// The space below the rows of a level that lists items drops into the folder on screen, through the
+    /// same gates as the rows: each drop adds its file
     /// once (no second target, such as the `onInsert` the list had, adds it again).
     @Test func listAreaDropsIntoTheShownLevelOnce() async throws {
         let state = try await open()
@@ -826,67 +899,6 @@ import KernirCore
         #expect(state.dropDirectory(forRow: nested, in: "src") == "src")
         #expect(state.dropDirectory(forRow: file, in: "") == "")
         await state.document.closeOnMain()
-    }
-
-    /// The iPad bug (r2): once a level lists rows, a drop on the empty space below them was refused
-    /// (the List's UICollectionView takes it, and the List's `.onDrop` never sees it). A layer over
-    /// that space takes it into the folder on screen; it starts just below the lowest row on
-    /// screen, so it never covers a row, and goes when the gap is shorter than a row.
-    @Test func dropLayerCoversTheSpaceBelowTheLowestRow() {
-        let list = CGRect(x: 0, y: 100, width: 400, height: 600)
-        let inset = ArchiveRowBottoms.rowBottomInset
-
-        #expect(ArchiveRowBottoms.dropLayerHeight(lowestRowBottom: 250, in: list) == 600 - (150 + inset))
-        // No row on screen: none (an empty level has its own layer).
-        #expect(ArchiveRowBottoms.dropLayerHeight(lowestRowBottom: nil, in: list) == nil)
-        // The rows reach the bottom (more below, scrolled), or leave less than a row's height: none.
-        #expect(ArchiveRowBottoms.dropLayerHeight(lowestRowBottom: 750, in: list) == nil)
-        #expect(ArchiveRowBottoms.dropLayerHeight(lowestRowBottom: 700 - ArchiveRowBottoms.minimumLayerHeight,
-                                                in: list) == nil)
-        // The lowest row above the list's top (scrolled under the bars): the whole list.
-        #expect(ArchiveRowBottoms.dropLayerHeight(lowestRowBottom: 40, in: list) == 600)
-    }
-
-    /// The layer follows the lowest row on screen: rows report their bottom edges while listed and
-    /// drop out when they go (scrolled away, deleted, hidden by a search).
-    @Test func rowBottomsTrackTheLowestRowOnScreen() {
-        let bottoms = ArchiveRowBottoms()
-        #expect(bottoms.lowestRowBottom == nil)
-
-        bottoms.set("a", 200)
-        bottoms.set("b", 320)
-        #expect(bottoms.lowestRowBottom == 320)
-        bottoms.set("b", 300)
-        #expect(bottoms.lowestRowBottom == 300)
-        bottoms.set("b", nil)
-        #expect(bottoms.lowestRowBottom == 200)
-        bottoms.set("a", nil)
-        #expect(bottoms.lowestRowBottom == nil)
-    }
-
-    /// Pushing a subfolder (or a full-screen preview) makes the level's rows disappear;
-    /// back on the level they reappear unmoved, so no geometry change reports them again. Each row
-    /// reports its last bottom edge on appear (what `archiveRowBottom` does), so the layer is back.
-    @Test func rowBottomsComeBackWhenTheRowsReappear() {
-        let bottoms = ArchiveRowBottoms()
-        // The rows lay out: geometry changes report them (the modifier keeps each as its last).
-        let laidOut: [(String, CGFloat)] = [("a", 200), ("b", 320)]
-        var last: [String: CGFloat] = [:]
-        for (id, bottom) in laidOut {
-            last[id] = bottom
-            bottoms.set(id, bottom)
-        }
-        #expect(bottoms.lowestRowBottom == 320)
-
-        // A subfolder is pushed: every row disappears.
-        for id in last.keys { bottoms.set(id, nil) }
-        #expect(bottoms.lowestRowBottom == nil)
-
-        // Back on the level: the rows appear again with no geometry change, each with its last.
-        for (id, bottom) in last { bottoms.set(id, bottom) }
-        #expect(bottoms.lowestRowBottom == 320)
-        #expect(ArchiveRowBottoms.dropLayerHeight(lowestRowBottom: bottoms.lowestRowBottom,
-                                                  in: CGRect(x: 0, y: 0, width: 400, height: 800)) != nil)
     }
 
     /// A web link hovering (no providers, types only) is refused: `public.url` conforms to
@@ -1008,6 +1020,32 @@ private func extractedCopies(named names: [String]) -> [URL] {
     return folders.filter { $0.hasPrefix(FakeReader.temporaryFolderPrefix) }.flatMap { folder in
         names.map { tmp.appendingPathComponent(folder).appendingPathComponent($0) }
             .filter { fileManager.fileExists(atPath: $0.path) }
+    }
+}
+
+/// Image data another app put on the pasteboard: its file doesn't load (`fileError`, as "Cannot load
+/// representation of type public.jpeg" from Photos or Safari), its data does. `dataLoads`: data loads started.
+private final class DataOnlyProvider: NSItemProvider, @unchecked Sendable {
+    private let fileError: any Error
+    private let loads = OSAllocatedUnfairLock(initialState: 0)
+    var dataLoads: Int { loads.withLock { $0 } }
+
+    init(type: String, data: Data, fileError: any Error = CocoaError(.fileReadUnknown)) {
+        self.fileError = fileError
+        super.init()
+        registerDataRepresentation(forTypeIdentifier: type, visibility: .all) { [loads] completion in
+            loads.withLock { $0 += 1 }
+            completion(data, nil)
+            return nil
+        }
+    }
+
+    override func loadFileRepresentation(forTypeIdentifier typeIdentifier: String,
+                                         completionHandler: @escaping @Sendable (URL?, (any Error)?) -> Void)
+        -> Progress {
+        let error = fileError
+        DispatchQueue.global().async { completionHandler(nil, error) }
+        return Progress(totalUnitCount: 1)
     }
 }
 

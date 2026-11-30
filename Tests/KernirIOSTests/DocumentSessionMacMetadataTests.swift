@@ -367,6 +367,12 @@ struct ChoiceStoreFixture {
 
     var isEmpty: Bool { defaults.object(forKey: MacMetadataChoiceStore.defaultsKey) == nil }
 
+    /// Save writes in place without asking to test the original first: Never Test, in these defaults.
+    @MainActor func neverTestBeforeReplacing(_ state: ScreenState) {
+        state.testBeforeReplaceDefaults = defaults
+        TestBeforeReplaceSettings(defaults: defaults).policy = .neverTest
+    }
+
     /// The paths the store keeps a record for, read from its defaults entry (JSON), in its spelling:
     /// standardized, symbolic links resolved.
     var recordedPaths: [String] {

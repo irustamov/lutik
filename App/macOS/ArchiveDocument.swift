@@ -9,6 +9,11 @@ final class ArchiveDocument: NSDocument {
     nonisolated(unsafe) static var engine: ArchiveEngine = .live
     /// Where remembered passwords live. Tests swap it and restore the default afterwards.
     nonisolated(unsafe) static var keychainService = KeychainPasswordStore.service
+    /// The sound of a refused command (`save(to:ofType:for:completionHandler:)` while busy). Tests swap it to
+    /// count the beeps (and keep the machine quiet) and restore the default afterwards.
+    /// Process-wide, hence static: every test that overrides it, or that saves a busy document (which beeps),
+    /// must stay nested in the `.serialized` `ArchiveDocumentTests` suite, or it races the others' count.
+    nonisolated(unsafe) static var beep: @MainActor () -> Void = { NSSound.beep() }
 
     /// Owned per document (one window per document). Nonisolated so `read(from:ofType:)` can
     /// reach it from a background thread.
@@ -26,11 +31,50 @@ final class ArchiveDocument: NSDocument {
 
     /// Files opened from this window in other apps: the document's until it closes, whichever
     /// model it has (Revert to Saved makes a new one; a failed reopen after a save leaves none).
-    let openedFiles = OpenedFiles()
+    let openedFiles = OpenedFiles(in: ArchiveDocument.openedFilesParent)
+
+    /// Where documents put their Open With copies: nil, the default folder (`OpenedFiles.defaultParent`), but while
+    /// tests host the app a folder of this run's own, `Kernir-<UUID>` in the one `openedFilesTestsFolderName` folder
+    /// of the temporary folder, so they leave the real cache folder alone and runs don't litter the temporary folder.
+    /// Named like a copy folder so that the first use sweeps earlier runs' folders there
+    /// (`OpenedFiles.removeLeftoverRuns`): each a day old (a crashed run's) has its copy folders swept as the launch
+    /// sweep does, then goes itself unless an edited copy stays in it. Recent ones, a live run's, are left alone, and
+    /// so is a live run's of any age: made at first use and locked (`OpenedFolderLock`) for the run's life, released
+    /// with the process. It stays after the run, empty once its documents closed, for a later run's sweep.
+    nonisolated static let openedFilesParent: URL? = openedFilesRun?.folder
+    /// `openedFilesParent` and the lock this run holds on it (nil if it couldn't be made or locked: copies still go
+    /// there, a crashed run's rules then).
+    private nonisolated static let openedFilesRun: (folder: URL, lock: OpenedFolderLock?)? = {
+        guard PreviewLeftoverSweeper.isHostedByTests else { return nil }
+        let tests = FileManager.default.temporaryDirectory.appendingPathComponent(openedFilesTestsFolderName,
+                                                                                  isDirectory: true)
+        OpenedFiles.removeLeftoverRuns(in: tests)
+        let folder = tests.appendingPathComponent("Kernir-\(UUID().uuidString)", isDirectory: true)
+        try? FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        return (folder, OpenedFolderLock(folder))
+    }()
+    /// The folder of the temporary folder holding each test run's `openedFilesParent`.
+    nonisolated static let openedFilesTestsFolderName = "Kernir-OpenWith-Tests"
 
     /// For an inner archive opened as an untitled copy: the folder holding the copy it reads
     /// from, deleted on close. (Its parent window doesn't track it.)
     var ownedTemporaryDirectory: URL?
+
+    /// For an inner archive opened from another window: that archive's name and the entry's path, for the
+    /// subtitle ("— in “outer.zip”") while the copy has no file of its own.
+    struct NestedOrigin: Equatable {
+        let parentName: String
+        let entryPath: String
+    }
+    var nestedOrigin: NestedOrigin? {
+        didSet { state.nestedParentName = nestedOrigin?.parentName }
+    }
+
+    /// The name the archives opened from this one show as their parent: the file's, else (an untitled copy
+    /// itself) its entry's, else the window's.
+    var nameForNestedChildren: String {
+        fileURL?.lastPathComponent ?? nestedOrigin.map { ($0.entryPath as NSString).lastPathComponent } ?? displayName
+    }
 
     /// The options of the save panel last shown, until the save it starts takes them.
     var savePanelOptions: SavePanelOptions?
@@ -46,6 +90,27 @@ final class ArchiveDocument: NSDocument {
     /// A split save succeeded. It leaves the document untitled (Save To semantics),
     /// but the user saved it, so later Dock drops open a new window (`takesMoreItems`).
     var savedSplitSet = false
+
+    /// What the read-only archive question (`askAboutReadOnlyChangeOnce()`) was answered with.
+    enum ReadOnlyChangeAnswer {
+        case saveAs, ignore
+    }
+
+    /// Set once the read-only archive question was shown: a later change is held without asking again.
+    private(set) var hasAskedAboutReadOnlyChange = false
+    /// Shows the read-only archive question, its title passed, and hands on the answer. Nil: an NSAlert sheet on
+    /// the window. Tests set it.
+    var readOnlyChangePresenter: (@MainActor (_ title: String,
+                                              _ answer: @escaping @MainActor (ReadOnlyChangeAnswer) -> Void) -> Void)?
+    /// Runs the Save As that the question's Save As… starts. Nil: `saveAs(nil)`, the standard panel. Tests set it.
+    var readOnlyChangeSaveAs: (@MainActor () -> Void)?
+    /// Shows a close review question (`reviewOpenedFiles`) about a changed copy, the answers it offers passed in
+    /// button order, and hands on the answer. Nil: an NSAlert sheet on the window. Tests set it.
+    var openedFileQuestion: (@MainActor (_ file: OpenedFiles.File, _ answers: [OpenedFilesReview.Answer],
+                                         _ answer: @escaping @MainActor (OpenedFilesReview.Answer) -> Void) -> Void)?
+    /// Runs the Save As that the close review's Save As… starts, and reports whether it saved. Nil: the standard
+    /// Save As panel. Tests set it.
+    var reviewSaveAs: (@MainActor (_ done: @escaping @MainActor (Bool) -> Void) -> Void)?
 
     /// The type the document was read as while it is one part of a multi-volume set
     /// (`reader.volumeURLs.count > 1`); nil otherwise. Set on the main actor with the model, so
@@ -102,9 +167,10 @@ final class ArchiveDocument: NSDocument {
     /// Nothing to save without a model: the archive is locked, or couldn't be reread after a save.
     override func validateUserInterfaceItem(_ item: any NSValidatedUserInterfaceItem) -> Bool {
         switch item.action {
-        // Not while View > Text Encoding reads the archive again: the save would race its reopen.
+        // Not while View > Text Encoding reads the archive again: the save would race its reopen. Nor while
+        // another operation runs (`save(to:)`).
         case #selector(save(_:)), #selector(saveAs(_:)):
-            model != nil && nameEncodingTask == nil && super.validateUserInterfaceItem(item)
+            model != nil && nameEncodingTask == nil && !state.isBusy && super.validateUserInterfaceItem(item)
         case #selector(selectNameEncoding(_:)):
             canChooseNameEncoding
         default:
@@ -141,7 +207,10 @@ final class ArchiveDocument: NSDocument {
 
     /// Asks about files opened from this archive and changed in another app (`reviewOpenedFiles`)
     /// before AppKit's own "save the changes?" question. A View > Text Encoding reopen still running
-    /// stops first, so the review, and the save it may start, see the listing as it is.
+    /// stops first, so the review, and the save it may start, see the listing as it is. A change another app
+    /// made during that question, or during the save it started, is asked about again before the close: a
+    /// watched change that went in meanwhile (`OpenedFiles.watchedUpdates`: during the question, or held by the
+    /// save and let in after it by `finishSave`), or a copy changed since the review.
     override func canClose(withDelegate delegate: Any, shouldClose shouldCloseSelector: Selector?,
                            contextInfo: UnsafeMutableRawPointer?) {
         nameEncodingTask?.cancel()
@@ -150,8 +219,26 @@ final class ArchiveDocument: NSDocument {
                 Self.report(false, to: delegate, selector: shouldCloseSelector, from: self, contextInfo: contextInfo)
                 return
             }
-            super.canClose(withDelegate: delegate, shouldClose: shouldCloseSelector, contextInfo: contextInfo)
+            // Without a window the review asks nothing: a copy left changed then is no reason to ask again.
+            let wasChanged = self.hasChangedOpenedFiles
+            let watchedUpdates = self.openedFiles.watchedUpdates
+            let box = Unmanaged.passRetained(CloseCheck { shouldClose in
+                if shouldClose, (self.openedFiles.watchedUpdates != watchedUpdates && self.isDocumentEdited)
+                    || (!wasChanged && self.hasChangedOpenedFiles) {
+                    self.canClose(withDelegate: delegate, shouldClose: shouldCloseSelector, contextInfo: contextInfo)
+                } else {
+                    Self.report(shouldClose, to: delegate, selector: shouldCloseSelector, from: self,
+                                contextInfo: contextInfo)
+                }
+            }).toOpaque()
+            super.canClose(withDelegate: self, shouldClose: #selector(self.closeChecked(_:shouldClose:contextInfo:)),
+                           contextInfo: box)
         }
+    }
+
+    @objc private func closeChecked(_ document: NSDocument, shouldClose: Bool, contextInfo: UnsafeMutableRawPointer?) {
+        guard let contextInfo else { return }
+        Unmanaged<CloseCheck>.fromOpaque(contextInfo).takeRetainedValue().done(shouldClose)
     }
 
     /// Stops extractions and previews still running, then deletes the model's temporary folders,
@@ -170,7 +257,93 @@ final class ArchiveDocument: NSDocument {
     /// Revert to Saved with a name field showing ends it without its typed name: the listing it named goes.
     override func revert(toContentsOf url: URL, ofType typeName: String) throws {
         actions?.cancelRename()
+        // An Update in flight on the replaced model must not land on it, nor on the window's undo stack. Retired
+        // only once super.revert has returned: install is the only thing that swaps the model, and nothing
+        // runs on the main actor in between.
+        // The edits held for Save As go on to the model reading the same read-only archive again
+        // (`ArchiveModel.takeHeldUpdates(from:)`): Revert discards edits, not what another app saved to a copy.
+        let replaced = model
+        defer {
+            if let replaced, model !== replaced {
+                model?.takeHeldUpdates(from: replaced)
+                replaced.retire()
+            }
+        }
         try super.revert(toContentsOf: url, ofType: typeName)
+    }
+
+    // MARK: - Watched copies
+
+    /// A change another app saved to a watched copy (`ArchiveActions.watchCopies`): a writable archive puts it in
+    /// as an Update (`ArchiveModel.applyWatchedChange`). A read-only one (RAR, ISO, single-stream .gz, a split set)
+    /// can't: the change is held for Save As (`ArchiveModel.holdWatchedChange`), with no undo step a plain Save
+    /// would try to write, and the first such change asks once whether to save a copy as ZIP or 7z. True when the
+    /// change went in as an Update.
+    func applyWatchedChange(_ file: ArchiveModel.OpenedFile) async -> Bool {
+        guard let model else { return false }
+        guard !model.isEditable else { return await model.applyWatchedChange(file) }
+        switch await model.holdWatchedChange(file) {
+        case .updated(let applied):
+            return applied
+        case .notHeld:
+            return false
+        case .held:
+            guard !isClosed else { return false }
+            askAboutReadOnlyChangeOnce()
+            return false
+        }
+    }
+
+    /// Whether a change is still held for Save As in this open, read-only document, with its copy still unseen:
+    /// a Save As may have written it, a split save written it into a set (`ArchiveModel.noteHeldUpdatesWritten`),
+    /// or the window closed, while the question waited for its turn.
+    private var hasReadOnlyChangeToAsk: Bool {
+        guard !isClosed, let model, !model.isEditable else { return false }
+        let files = model.openedFiles
+        return model.heldUpdates.contains { !files.isSeen(files.current($0.seen)) }
+    }
+
+    /// "“x.rar” can't be changed. To keep your edit, save a copy as ZIP or 7z." [Save As…] [Ignore], once per
+    /// document: Save As… runs the standard Save As panel (writable formats only), whose save writes the held
+    /// changes; Ignore leaves them held, for a later Save As, and for the close review.
+    private func askAboutReadOnlyChangeOnce() {
+        guard !hasAskedAboutReadOnlyChange else { return }
+        let name = fileURL?.lastPathComponent ?? displayName ?? ""
+        let title = String(localized: "“\(name)” can't be changed.",
+                           comment: "Alert title when a file opened from a read-only archive (RAR, ISO…) was saved in another app: the archive can't take the edit. %@ = the archive's file name.")
+        let answer: @MainActor (ReadOnlyChangeAnswer) -> Void = { [weak self] reply in
+            guard let self, reply == .saveAs, self.hasReadOnlyChangeToAsk else { return }
+            if let saveAs = self.readOnlyChangeSaveAs { return saveAs() }
+            guard let window = self.windowControllers.first?.window else { return self.saveAs(nil) }
+            // After the alert's sheet has gone: the save panel is a sheet too.
+            window.whenNoSheetAttached { self.saveAs(nil) }
+        }
+        if let presenter = readOnlyChangePresenter {
+            hasAskedAboutReadOnlyChange = true
+            return presenter(title, answer)
+        }
+        guard let window = windowControllers.first?.window else { return }
+        hasAskedAboutReadOnlyChange = true
+        window.whenNoSheetAttached { [weak self] in
+            // Asked only if there is still something to save: not after a Save As wrote it meanwhile. A later
+            // held change asks then.
+            guard let self else { return }
+            guard self.hasReadOnlyChangeToAsk else {
+                self.hasAskedAboutReadOnlyChange = false
+                return
+            }
+            let alert = NSAlert()
+            alert.messageText = title
+            alert.informativeText = String(localized: "To keep your edit, save a copy as ZIP or 7z.",
+                                           comment: "Alert text under ““x.rar” can't be changed.”: a file opened from a read-only archive was saved in another app; Save As writes the edit into a ZIP or 7z copy.")
+            alert.addButton(withTitle: String(localized: "Save As…",
+                                              comment: "File menu command (⇧⌘S) that saves the archive under a new name or format."))
+            alert.addButton(withTitle: String(localized: "Ignore",
+                                              comment: "Button in the alert about an edit a read-only archive can't take: dismisses it; the edit waits for Save As or the close review."))
+            alert.beginSheetModal(for: window) { response in
+                answer(response == .alertFirstButtonReturn ? .saveAs : .ignore)
+            }
+        }
     }
 
     // MARK: - Edited state
@@ -403,6 +576,17 @@ final class ArchiveDocument: NSDocument {
     /// then adopts the written file once NSDocument has moved it into place.
     override func save(to url: URL, ofType typeName: String, for saveOperation: NSDocument.SaveOperationType,
                        completionHandler: @escaping (Error?) -> Void) {
+        // Not while another operation runs (`state.isBusy`), as Save and Save As are off then: a nested archive's
+        // open still waiting out its "Opening…" sheet's delay would find this save's sheet in its place, and run
+        // with no sheet or Cancel. Nothing is written, nor asked about.
+        // Save and Save As are off in the menu then (`validateUserInterfaceItem`), so this is the close/Quit alert's
+        // Save, the close review's Update or Save As… (OpenedFilesReview.swift), or a save from code. A refusal beeps once and answers `userCancelled`: no write, no sheet, no
+        // alert, and a close that asked for the Save stays open.
+        guard !state.isBusy else {
+            savePanelOptions = nil
+            Self.beep()
+            return completionHandler(CocoaError(.userCancelled))
+        }
         // A set is read-only: nothing may land on one of its parts. The engine's own check can't
         // see this, because NSDocument writes to a temporary file and swaps it in afterwards.
         if let parts = model?.reader?.volumeURLs, ArchiveSaveSettings.isVolumePart(url, of: parts) {
@@ -431,12 +615,39 @@ final class ArchiveDocument: NSDocument {
             saveSplit(to: url, settings: options.settings, completionHandler: completionHandler)
             return
         }
-        let cancellation = TaskCancellation()
         // Set when this save comes from the save panel; a plain ⌘S uses the model's options, or the
         // app's "Exclude Mac metadata" default when no panel has saved it. It writes
         // the format of `typeName`, which comes from the file's extension, not its content.
+        // Read before any test of the original: another save may set them meanwhile.
         let panelSettings = savePanelOptions?.settings
         savePanelOptions = nil
+        // A save over the original may test it first (`testBeforeReplacing`): ⌘S, or a Save As onto the
+        // original's own file (the panel's "Replace"). Never Save To, an autosave or a Save As elsewhere.
+        // The test reads the original as it is on disk; the panel's settings apply only once the save is done.
+        if saveOperation == .saveOperation || saveOperation == .saveAsOperation,
+           let original = fileURL, Self.isSameFile(url, original),
+           let reader = model?.reader, let window = windowControllers.first?.window, let actions {
+            testBeforeReplacing(reader, in: window, actions: actions) { replace in
+                guard replace else { return completionHandler(CocoaError(.userCancelled)) }
+                self.saveTested(to: url, ofType: typeName, for: saveOperation, targetFormat: targetFormat,
+                                panelSettings: panelSettings, completionHandler: completionHandler)
+            }
+            return
+        }
+        saveTested(to: url, ofType: typeName, for: saveOperation, targetFormat: targetFormat,
+                   panelSettings: panelSettings, completionHandler: completionHandler)
+    }
+
+    /// Both name the same file, spelled differently or through a symbolic link.
+    private static func isSameFile(_ url: URL, _ other: URL) -> Bool {
+        url.standardizedFileURL.resolvingSymlinksInPath() == other.standardizedFileURL.resolvingSymlinksInPath()
+    }
+
+    /// The save itself, once any test of the original let it go on.
+    private func saveTested(to url: URL, ofType typeName: String, for saveOperation: NSDocument.SaveOperationType,
+                            targetFormat: ArchiveFormat?, panelSettings: ArchiveSaveSettings?,
+                            completionHandler: @escaping (Error?) -> Void) {
+        let cancellation = TaskCancellation()
         let operation = OperationProgress(title: String(localized: "Saving “\(url.lastPathComponent)”…"),
                                           fraction: nil, cancel: { cancellation.cancel() })
         let snapshot = model.map {
@@ -449,6 +660,9 @@ final class ArchiveDocument: NSDocument {
         }
         pendingSave.withLock { $0 = snapshot }
         state.progress = operation
+        // A change another app saves to a watched copy meanwhile would be dropped by `didSave`: it waits for
+        // the save, then goes in against the saved archive (`finishSave` releases it).
+        openedFiles.holdChanges()
         // Read before the save replaces the original: an archive saved from a downloaded one stays
         // quarantined, the sandbox no longer marks what it writes (QuarantinePropagation).
         let quarantine = model.flatMap { QuarantinePropagation.Mark(of: $0.quarantineSources) }
@@ -464,6 +678,8 @@ final class ArchiveDocument: NSDocument {
                 return
             }
             Task {
+                // A file of its own now: the subtitle no longer names the archive it came out of.
+                self.state.nestedParentName = nil
                 var reopenError: (any Error)?
                 do {
                     if let panelSettings { self.model?.apply(panelSettings) }
@@ -478,7 +694,8 @@ final class ArchiveDocument: NSDocument {
                             Self.logger.notice("Adopting the saved archive dropped edits made during the save")
                         }
                         // The old snapshot and its undo history refer to the file that was replaced.
-                        self.model?.didSave(reader: reader)
+                        // A writable format wrote the changes held for Save As (`ArchiveModel.saveChanges(as:)`).
+                        self.model?.didSave(reader: reader, wroteHeld: targetFormat?.isWritable == true)
                     }
                     // The saved file is one ordinary archive.
                     self.volumeSetType.withLock { $0 = nil }
@@ -487,6 +704,12 @@ final class ArchiveDocument: NSDocument {
                     reopenError = error
                     // The file already holds the changes; keeping them would apply them twice on
                     // the next save. Drop the stale model; reopening the document reads it again.
+                    // The Updates it put in are in the file too: a later Revert must not take them back.
+                    if let model = self.model {
+                        if targetFormat?.isWritable == true { model.noteHeldUpdatesSaved() }
+                        self.openedFiles.noteArchiveSaved(by: ObjectIdentifier(model))
+                    }
+                    self.model?.retire()
                     self.state.model = nil
                     // Its undo steps would edit it, and move opened copies, out of sight.
                     self.undoManager?.removeAllActions()
@@ -525,6 +748,19 @@ final class ArchiveDocument: NSDocument {
     /// a sheet, and one begun while SwiftUI is still dismissing the progress sheet never appears.
     func finishSave(_ error: (any Error)?, _ completionHandler: @escaping (Error?) -> Void) {
         state.progress = nil
+        // After `didSave`: a held change goes into the saved archive's model as an Update of its own, before
+        // NSDocument hears the save is done. A closing save closes the document then, deleting the copies.
+        if let looks = openedFiles.releaseChanges() {
+            Task {
+                await looks.value
+                self.reportSave(error, completionHandler)
+            }
+            return
+        }
+        reportSave(error, completionHandler)
+    }
+
+    private func reportSave(_ error: (any Error)?, _ completionHandler: @escaping (Error?) -> Void) {
         guard error != nil, let window = windowControllers.first?.window else {
             completionHandler(error)
             return
@@ -759,4 +995,10 @@ struct ReopenAfterSaveError: LocalizedError {
     }
 
     var recoverySuggestion: String? { underlying.localizedDescription }
+}
+
+/// Carries the rest of `canClose(withDelegate:shouldClose:contextInfo:)` through AppKit's `contextInfo`.
+private final class CloseCheck {
+    let done: @MainActor (Bool) -> Void
+    init(_ done: @escaping @MainActor (Bool) -> Void) { self.done = done }
 }

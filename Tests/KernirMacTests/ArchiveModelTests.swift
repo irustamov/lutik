@@ -439,24 +439,233 @@ private func folder(_ path: String) -> ArchiveEntry {
     let model = makeModel()
     model.add([notes], to: "assets")
 
-    #expect(try await model.localFileURL(for: "assets/notes.txt") == notes)
-    let readme = try await model.localFileURL(for: "README.md")
+    #expect(try await model.localFileURL(for: "assets/notes.txt", purpose: .preview) == notes)
+    let readme = try await model.localFileURL(for: "README.md", purpose: .preview)
     defer { try? FileManager.default.removeItem(at: readme.deletingLastPathComponent()) }
     #expect(readme.lastPathComponent == "README.md")
     #expect(try contents(of: readme) == "README.md")
-    let assets = try await model.localFileURL(for: "assets")
+    let assets = try await model.localFileURL(for: "assets", purpose: .preview)
     defer { try? FileManager.default.removeItem(at: assets.deletingLastPathComponent()) }
     #expect(assets.lastPathComponent == "assets")
     #expect(try contents(of: assets.appendingPathComponent("notes.txt")) == "hello")
     #expect(FileManager.default.fileExists(atPath: assets.appendingPathComponent("cover.png").path))
     await #expect(throws: ArchiveError.entryNotFound("missing")) {
-        try await model.localFileURL(for: "missing")
+        try await model.localFileURL(for: "missing", purpose: .preview)
     }
+}
+
+/// A drag out hands its URL to another app, which may move or delete it (Finder's ⌘-drag, the Trash): an
+/// unrenamed pending file comes as a copy under its name, never the user's file; a preview still gets the file.
+@MainActor @Test func handedOverPendingFileIsACopy() async throws {
+    let dir = try makeTempDirectory()
+    defer { try? FileManager.default.removeItem(at: dir) }
+    let notes = try makeFile("notes.txt", in: dir)
+    let model = makeModel()
+    defer { model.removeTemporaryFiles() }
+    model.add([notes], to: "assets")
+
+    let deleted = try await model.localFileURL(for: "assets/notes.txt", purpose: .handOver)
+    #expect(deleted.resolvingSymlinksInPath() != notes.resolvingSymlinksInPath())
+    #expect(deleted.lastPathComponent == "notes.txt")
+    #expect(try contents(of: deleted) == "hello")
+    try FileManager.default.removeItem(at: deleted)
+    #expect(try contents(of: notes) == "hello")
+
+    let moved = try await model.localFileURL(for: "assets/notes.txt", purpose: .handOver)
+    #expect(moved.resolvingSymlinksInPath() != notes.resolvingSymlinksInPath())
+    try FileManager.default.moveItem(at: moved, to: dir.appendingPathComponent("moved.txt"))
+    #expect(try contents(of: notes) == "hello")
+    #expect(try contents(of: dir.appendingPathComponent("moved.txt")) == "hello")
+
+    // The copies are the model's temporary files: the document's close takes them, never the user's file.
+    let kept = try await model.localFileURL(for: "assets/notes.txt", purpose: .handOver)
+    #expect(kept.deletingLastPathComponent().lastPathComponent.hasPrefix("Kernir-"))
+    model.removeTemporaryFiles()
+    #expect(!FileManager.default.fileExists(atPath: kept.path))
+    #expect(try contents(of: notes) == "hello")
+    // Previewing reads the user's file in place.
+    #expect(try await model.localFileURL(for: "assets/notes.txt", purpose: .preview) == notes)
+}
+
+/// An added folder handed over is a copy too, with no link in it that leads out (`ExportLinkSweep`); the user's
+/// folder keeps its links and files when the copy goes.
+@MainActor @Test func handedOverPendingFolderIsASweptCopy() async throws {
+    let dir = try makeTempDirectory()
+    defer { try? FileManager.default.removeItem(at: dir) }
+    let secret = try makeFile("secret.txt", in: dir, contents: "secret")
+    let pics = dir.appendingPathComponent("pics", isDirectory: true)
+    try makeFile("a.txt", in: pics)
+    try FileManager.default.createSymbolicLink(atPath: pics.appendingPathComponent("out").path,
+                                               withDestinationPath: secret.path)
+    try FileManager.default.createSymbolicLink(atPath: pics.appendingPathComponent("in").path,
+                                               withDestinationPath: "a.txt")
+    let model = makeModel()
+    defer { model.removeTemporaryFiles() }
+    model.add([pics], to: "")
+
+    let url = try await model.localFileURL(for: "pics", purpose: .handOver)
+    #expect(url.resolvingSymlinksInPath() != pics.resolvingSymlinksInPath())
+    #expect(url.lastPathComponent == "pics")
+    #expect(try contents(of: url.appendingPathComponent("a.txt")) == "hello")
+    #expect(try contents(of: url.appendingPathComponent("in")) == "hello")
+    #expect((try? FileManager.default.destinationOfSymbolicLink(atPath: url.appendingPathComponent("out").path)) == nil)
+
+    try FileManager.default.removeItem(at: url)
+    #expect(try contents(of: pics.appendingPathComponent("a.txt")) == "hello")
+    #expect(try FileManager.default.destinationOfSymbolicLink(atPath: pics.appendingPathComponent("out").path)
+        == secret.path)
+    #expect(try contents(of: secret) == "secret")
+    #expect(try await model.localFileURL(for: "pics", purpose: .preview) == pics)
+}
+
+/// A single added link handed over: the sweep takes it out of its clone, so nothing is left to hand over; that
+/// fails as a link, and the clone's `Kernir-<UUID>` folder goes too, no longer one of the model's temporary
+/// folders. The user's link stays.
+@MainActor @Test func handedOverPendingLinkFailsAndLeavesNoFolder() async throws {
+    let dir = try makeTempDirectory()
+    defer { try? FileManager.default.removeItem(at: dir) }
+    let parent = try makeTempDirectory()
+    defer { try? FileManager.default.removeItem(at: parent) }
+    let secret = try makeFile("secret.txt", in: dir, contents: "secret")
+    let link = dir.appendingPathComponent("out")
+    try FileManager.default.createSymbolicLink(atPath: link.path, withDestinationPath: secret.path)
+    let model = makeModel()
+    model.temporaryDirectoryParent = parent
+    defer { model.removeTemporaryFiles() }
+    model.add([link], to: "")
+
+    await #expect(throws: ExportedLinksError(names: ["out"])) {
+        try await model.localFileURL(for: "out", purpose: .handOver)
+    }
+    #expect(model.temporaryDirectories.isEmpty)
+    #expect(try FileManager.default.contentsOfDirectory(atPath: parent.path).isEmpty)
+    #expect(try FileManager.default.destinationOfSymbolicLink(atPath: link.path) == secret.path)
+    #expect(try contents(of: secret) == "secret")
+}
+
+/// A pending file handed over whose task is cancelled (here before it starts: the clone's copy runs, then
+/// the check after it throws): no clone, no `Kernir-<UUID>` folder, and none left among the model's temporary
+/// folders. The user's file stays.
+@MainActor @Test func cancelledHandOverOfAPendingFileLeavesNoFolder() async throws {
+    let dir = try makeTempDirectory()
+    defer { try? FileManager.default.removeItem(at: dir) }
+    let parent = try makeTempDirectory()
+    defer { try? FileManager.default.removeItem(at: parent) }
+    let notes = try makeFile("notes.txt", in: dir)
+    let model = makeModel()
+    model.temporaryDirectoryParent = parent
+    defer { model.removeTemporaryFiles() }
+    model.add([notes], to: "assets")
+
+    let task = Task { @MainActor in
+        withUnsafeCurrentTask { $0?.cancel() }
+        return try await model.localFileURL(for: "assets/notes.txt", purpose: .handOver)
+    }
+    await #expect(throws: CancellationError.self) { try await task.value }
+    #expect(model.temporaryDirectories.isEmpty)
+    #expect(try FileManager.default.contentsOfDirectory(atPath: parent.path).isEmpty)
+    #expect(try contents(of: notes) == "hello")
+}
+
+/// A reader that writes `linked` as a symlink to `target` (a crafted archive's link out) and, as the real reader
+/// does for a link that leads out, won't serve it as a file.
+private struct EscapingLinkReader: ArchiveReading {
+    let base: FakeReader
+    let linked: String
+    let target: URL
+
+    var url: URL { base.url }
+    var format: ArchiveFormat { base.format }
+    var entries: [ArchiveEntry] { base.entries }
+    var isEncrypted: Bool { base.isEncrypted }
+    var compressionMethod: ArchiveCompressionMethod? { base.compressionMethod }
+
+    func extract(_ paths: [String]?, to directory: URL, progress: ArchiveProgressHandler?) async throws {
+        try await base.extract(paths, to: directory, progress: progress)
+        let item = directory.appendingPathComponent(linked)
+        try FileManager.default.removeItem(at: item)
+        try FileManager.default.createSymbolicLink(at: item, withDestinationURL: target)
+    }
+
+    func extractToTemporaryFile(_ path: String) async throws -> URL {
+        throw ArchiveError.entryNotFound(path)
+    }
+}
+
+/// A renamed archive link that leads out, previewed: the sweep takes it out of its extraction and the reader
+/// won't serve it, so it fails as a link, and the extraction's `Kernir-<UUID>` folder goes too, no longer one of
+/// the model's temporary folders. The file outside stays.
+@MainActor @Test func sweptRenamedLinkFailsAndLeavesNoFolder() async throws {
+    let dir = try makeTempDirectory()
+    defer { try? FileManager.default.removeItem(at: dir) }
+    let parent = try makeTempDirectory()
+    defer { try? FileManager.default.removeItem(at: parent) }
+    let secret = try makeFile("secret.txt", in: dir, contents: "secret")
+    let reader = EscapingLinkReader(base: FakeReader(entries: [file("photo.jpg")]), linked: "photo.jpg",
+                                    target: secret)
+    let model = ArchiveModel(reader: reader, undoManager: nil)
+    model.temporaryDirectoryParent = parent
+    defer { model.removeTemporaryFiles() }
+    #expect(model.rename("photo.jpg", to: "cat.jpg") == .success("cat.jpg"))
+
+    await #expect(throws: ExportedLinksError(names: ["cat.jpg"])) {
+        try await model.localFileURL(for: "cat.jpg", purpose: .preview)
+    }
+    #expect(model.temporaryDirectories.isEmpty)
+    #expect(try FileManager.default.contentsOfDirectory(atPath: parent.path).isEmpty)
+    #expect(try contents(of: secret) == "secret")
+}
+
+/// A folder previewed whose extraction fails partway (the reader wrote it, then failed): the reader's error comes
+/// as it is, and the partial `Kernir-<UUID>` folder goes, no longer one of the model's temporary folders.
+@MainActor @Test func failedPreviewExtractionLeavesNoFolder() async throws {
+    let parent = try makeTempDirectory()
+    defer { try? FileManager.default.removeItem(at: parent) }
+    let reader = GatedReader(base: FakeReader(entries: SampleArchive().entries)) {
+        throw ArchiveError.corrupted("bad block")
+    }
+    let model = ArchiveModel(reader: reader, undoManager: nil)
+    model.temporaryDirectoryParent = parent
+    defer { model.removeTemporaryFiles() }
+
+    await #expect(throws: ArchiveError.corrupted("bad block")) {
+        try await model.localFileURL(for: "assets", purpose: .preview)
+    }
+    #expect(model.temporaryDirectories.isEmpty)
+    #expect(try FileManager.default.contentsOfDirectory(atPath: parent.path).isEmpty)
+}
+
+/// A renamed added folder handed over is a swept clone under its new name; the user's folder keeps its name, its
+/// files and its links.
+@MainActor @Test func handedOverRenamedPendingFolderIsASweptCopyUnderItsNewName() async throws {
+    let dir = try makeTempDirectory()
+    defer { try? FileManager.default.removeItem(at: dir) }
+    let secret = try makeFile("secret.txt", in: dir, contents: "secret")
+    let pics = dir.appendingPathComponent("pics", isDirectory: true)
+    try makeFile("a.txt", in: pics)
+    try FileManager.default.createSymbolicLink(atPath: pics.appendingPathComponent("out").path,
+                                               withDestinationPath: secret.path)
+    let model = makeModel()
+    defer { model.removeTemporaryFiles() }
+    model.add([pics], to: "")
+    #expect(model.rename("pics", to: "photos") == .success("photos"))
+
+    let url = try await model.localFileURL(for: "photos", purpose: .handOver)
+    #expect(url.lastPathComponent == "photos")
+    #expect(url.deletingLastPathComponent().lastPathComponent.hasPrefix("Kernir-"))
+    #expect(try contents(of: url.appendingPathComponent("a.txt")) == "hello")
+    #expect((try? FileManager.default.destinationOfSymbolicLink(atPath: url.appendingPathComponent("out").path)) == nil)
+
+    try FileManager.default.removeItem(at: url)
+    #expect(try contents(of: pics.appendingPathComponent("a.txt")) == "hello")
+    #expect(try FileManager.default.destinationOfSymbolicLink(atPath: pics.appendingPathComponent("out").path)
+        == secret.path)
+    #expect(try contents(of: secret) == "secret")
 }
 
 @MainActor @Test func removeTemporaryFilesDeletesFolderExtractions() async throws {
     let model = makeModel()
-    let assets = try await model.localFileURL(for: "assets")
+    let assets = try await model.localFileURL(for: "assets", purpose: .preview)
     let directory = assets.deletingLastPathComponent()
     defer { try? FileManager.default.removeItem(at: directory) }
     #expect(directory.deletingLastPathComponent().resolvingSymlinksInPath()
@@ -705,7 +914,7 @@ func folderWithOnlyMetadataExtractsEmpty(paths: [String]?) async throws {
 @MainActor @Test func localFileURLForSourceFolderHasNoMetadata() async throws {
     let model = makeModel(nestedMetadataEntries())
 
-    let url = try await model.localFileURL(for: "src")
+    let url = try await model.localFileURL(for: "src", purpose: .preview)
     defer { try? FileManager.default.removeItem(at: url.deletingLastPathComponent()) }
 
     // fileExists, not a listing: Foundation can hide AppleDouble names from directory listings.
@@ -727,7 +936,7 @@ func folderWithOnlyMetadataExtractsEmpty(paths: [String]?) async throws {
     #expect(exists("\(nfd)/main.swift", in: dir))
     #expect(!exists("\(nfd)/._main.swift", in: dir))
 
-    let url = try await model.localFileURL(for: nfd)
+    let url = try await model.localFileURL(for: nfd, purpose: .preview)
     defer { try? FileManager.default.removeItem(at: url.deletingLastPathComponent()) }
     #expect(exists("main.swift", in: url))
     #expect(!exists("._main.swift", in: url))
@@ -1002,11 +1211,11 @@ private func bytes(_ string: String) -> [UInt8] { Array(string.utf8) }
     #expect(try bytes(contents(of: childOutput.appendingPathComponent(nfcCafe + "/b.txt"))) == bytes(nfdCafe + "/b.txt"))
     #expect(!FileManager.default.fileExists(atPath: childOutput.appendingPathComponent(nfcCafe + "/a.txt").path))
 
-    let child = try await model.localFileURL(for: nfcCafe + "/b.txt")
+    let child = try await model.localFileURL(for: nfcCafe + "/b.txt", purpose: .preview)
     defer { try? FileManager.default.removeItem(at: child.deletingLastPathComponent()) }
     #expect(try bytes(contents(of: child)) == bytes(nfdCafe + "/b.txt"))
 
-    let opened = try await model.localFileURL(for: nfcCafe)
+    let opened = try await model.localFileURL(for: nfcCafe, purpose: .preview)
     defer { try? FileManager.default.removeItem(at: opened.deletingLastPathComponent()) }
     #expect(try bytes(contents(of: opened.appendingPathComponent("a.txt"))) == bytes(nfcCafe + "/a.txt"))
     #expect(try bytes(contents(of: opened.appendingPathComponent("b.txt"))) == bytes(nfdCafe + "/b.txt"))

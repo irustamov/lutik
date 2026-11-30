@@ -122,7 +122,7 @@ final class EditUITests: XCTestCase {
         let reopened = XCTExpectFailure("iOS 27: launch browser lists Kernir's folder as empty. "
                                         + "Known iOS 27 launch-browser issue.",
                                         options: options) { () -> Bool in
-            app.navigationBars.buttons["BackButton"].firstMatch.tap()
+            app.backButton.tap()
             XCTAssertTrue(app.waitForLaunchBrowserInFront(timeout: 10), app.debugDescription)
             app.pickInLaunchBrowser("deflate.zip")
             if app.staticTexts["Folder is Empty"].firstMatch.exists { return false }
@@ -143,12 +143,31 @@ final class EditUITests: XCTestCase {
         let row = app.row("test.bin")
         app.waitForArchive(row)
 
+        let delete = app.collectionViews.buttons["Delete"]
         row.swipeLeft()
-        XCTAssertFalse(app.collectionViews.buttons["Delete"].waitForExistence(timeout: 2))
-        XCTAssertTrue(row.exists)
+        XCTAssertFalse(delete.waitForExistence(timeout: 2), app.debugDescription)
+        // A horizontal drag on a row with no swipe actions can end as a tap on the row, which opens
+        // its preview (stock UIKit: swipeActions(at:) returns nil for a read-only archive, so the swipe
+        // lands as a tap, performPrimaryActionForItemAt). Seen on iOS 17 and on the iOS 27.2 iPhone
+        // and iPad sims (they open it every time), so it is no failure: it shows the row has no
+        // swipe action, as the same swipe on an editable row reveals Delete (`deleteBySwiping`). Close it and swipe once
+        // more: the row must be there, still without Delete; a second preview is the same tap.
+        let closeAnyPreview = {
+            guard app.previewController.waitForExistence(timeout: 3) else { return false }
+            app.closePreview()
+            XCTAssertTrue(row.waitForExistence(timeout: 5), "the row is gone after the preview\n\(app.debugDescription)")
+            return true
+        }
+        if closeAnyPreview() {
+            row.swipeLeft()
+            XCTAssertFalse(delete.waitForExistence(timeout: 2), app.debugDescription)
+            _ = closeAnyPreview()
+        }
+        XCTAssertFalse(app.previewController.exists, "a preview opened late and covers the list")
+        XCTAssertTrue(row.exists, app.debugDescription)
         // Nothing to undo or save: the bar has no Undo, Redo or Save.
         for name in ["Undo", "Redo", "Save"] {
-            XCTAssertFalse(app.navigationBars.buttons[name].exists, name)
+            XCTAssertFalse(app.navigationBars.buttons[name].exists, "\(name)\n\(app.debugDescription)")
         }
     }
 
@@ -163,6 +182,9 @@ final class EditUITests: XCTestCase {
         field.tap()
         field.typeText("kernir")
         app.buttons["Open"].tap()
+        // The row can match while the password sheet is still dismissing (a row behind it), so
+        // wait for the sheet to be gone before looking for the row and swiping it.
+        XCTAssertTrue(field.waitForNonExistence(timeout: 10), "the password sheet stayed up after Open\n\(app.debugDescription)")
         let row = app.row("hello.txt")
         app.waitForArchive(row)
         XCTAssertFalse(field.exists)
@@ -205,6 +227,22 @@ final class EditUITests: XCTestCase {
         XCTAssertTrue(app.buttons["Save"].waitForNonExistence(timeout: 5))
     }
 
+    /// VoiceOver reads a row's Button element, not its cell: in Select mode a selected row says it is
+    /// selected, and stops saying so once deselected.
+    func testSelectedRowElementIsSelected() {
+        let app = XCUIApplication()
+        app.launchOpening(fixture: "zip/deflate.zip")
+        let hello = app.row("hello.txt")
+        app.waitForArchive(hello)
+
+        app.startSelecting()
+        hello.tap()
+        XCTAssertTrue(app.toolbars.buttons["Delete"].waitForEnabled(timeout: 5), "hello.txt is selected")
+        XCTAssertTrue(hello.wait(until: "isSelected == true", timeout: 5), "not selected\n\(app.debugDescription)")
+        hello.tap()
+        XCTAssertTrue(hello.wait(until: "isSelected == false", timeout: 5), "still selected\n\(app.debugDescription)")
+    }
+
     /// Select and Save a Copy… sit in the same place at the root and at a pushed level: on the
     /// bar itself on a regular-width iPad, in "More" on iPhone.
     func testSelectPlacementSameOnEveryLevel() {
@@ -241,7 +279,7 @@ final class EditUITests: XCTestCase {
         app.assertSaveOnBar()
 
         // Back at the root, its own Save shows the same pending edit.
-        app.navigationBars.buttons["BackButton"].tap()
+        app.backButton.tap()
         XCTAssertTrue(docs.waitForExistence(timeout: 5))
         app.assertSaveOnBar()
     }
@@ -323,7 +361,7 @@ final class EditUITests: XCTestCase {
         app.deleteBySwiping(row)
         app.assertSaveOnBar()
 
-        app.navigationBars.buttons["BackButton"].tap()
+        app.backButton.tap()
         XCTAssertTrue(app.waitForLaunchBrowserInFront(timeout: 10))
         XCTAssertTrue(app.buttons["Save"].waitForNonExistence(timeout: 5))
     }
@@ -612,15 +650,69 @@ extension XCUIApplication {
     }
 
     /// Closes the share sheet without sharing: its Close button, or (in an iPad popover, which
-    /// has none) a tap outside it.
+    /// has none) a tap outside it. The wait is long: under the simulator's animation stalls the sheet
+    /// once took over 5 s to go.
+    /// The outside tap is for a real popover only (`isRegularWidth`): iOS 17.4's iPhone sheet has a
+    /// `PopoverDismissRegion` too, often before its Close, and a tap there doesn't close the sheet.
+    /// At compact width this waits for Close and taps outside only if no Close ever comes.
     func dismissShareSheet(file: StaticString = #filePath, line: UInt = #line) {
+        let sheet = otherElements["ActivityListView"]
         let close = buttons["header.closeButton"]
-        if close.exists {
-            close.tap()
+        // iOS 17: the sheet's Close has no identifier; it sits in the sheet's own bar.
+        let legacyClose = navigationBars["UIActivityContentView"].buttons["Close"]
+        let outside = otherElements["PopoverDismissRegion"].firstMatch
+        let hasClose = { close.exists || legacyClose.exists }
+        // Right after `assertShareSheetShown` iOS 17's sheet may still be coming up: its Close not
+        // there yet, or there but moving, where a tap is lost and the sheet stays (iPhone iOS 17.4).
+        if isRegularWidth {
+            _ = waitFor({ hasClose() || outside.exists }, timeout: 5)
         } else {
-            otherElements["PopoverDismissRegion"].firstMatch.tap()
+            // No fail-fast without Close: under a host stall iOS 27.2's iPhone sheet came up with its
+            // remote content (and Close) still missing after 10 s, and the outside tap below closed it.
+            _ = waitFor(hasClose, timeout: 10)
         }
-        XCTAssertTrue(otherElements["ActivityListView"].waitForNonExistence(timeout: 5), file: file, line: line)
+        let legacy = !close.exists && legacyClose.exists
+        if close.exists || legacy {
+            let button = legacy ? legacyClose : close
+            // If Close never settled, the sheet may have been moving at the tap and its frame then
+            // says nothing: a retry then needs only the sheet to be at rest.
+            let settled = legacy && waitForStableFrame(legacyClose, hittable: true)
+            let before = settled ? (try? sheet.snapshot().frame) : nil
+            button.tap()
+            // iOS 17: a tap the sheet didn't take (it sits still where it was): Close once more.
+            // A sheet that moved, or went, by then is left alone; a second tap could find it gone.
+            // The tap goes to the snapshot's centre through a coordinate: `onScreen` reads no
+            // occlusion, and a coordinate tap can't fail on an element gone since; the wait below judges.
+            if legacy, !sheet.waitForNonExistence(timeout: 8), sheetAtRest(sheet, at: before),
+               let target = onScreenFrame(button) {
+                coordinate(withNormalizedOffset: .zero)
+                    .withOffset(CGVector(dx: target.midX, dy: target.midY)).tap()
+            }
+        } else if outside.exists {
+            outside.tap()
+        }
+        XCTAssertTrue(sheet.waitForNonExistence(timeout: 20), "the share sheet did not close\n\(debugDescription)",
+                      file: file, line: line)
+    }
+
+    /// `element`'s frame if it is there, enabled and inside the app's frame, read from one snapshot:
+    /// `exists` then `isHittable` are two queries, and the second fails the test if the element went between them.
+    private func onScreenFrame(_ element: XCUIElement) -> CGRect? {
+        guard let snap = try? element.snapshot(), snap.isEnabled, !snap.frame.isEmpty,
+              frame.contains(snap.frame) else { return nil }
+        return snap.frame
+    }
+
+    /// `sheet` is still up and its frame (one snapshot per read) is the same on four reads 0.3 s
+    /// apart, and equal to `frame` if given. Only a close the sheet accepted but had not begun to
+    /// play ~9 s after the tap still reads as a lost tap here.
+    private func sheetAtRest(_ sheet: XCUIElement, at frame: CGRect?) -> Bool {
+        guard let first = try? sheet.snapshot().frame, frame == nil || first == frame else { return false }
+        for _ in 0..<3 {
+            Thread.sleep(forTimeInterval: 0.3)
+            guard (try? sheet.snapshot().frame) == first else { return false }
+        }
+        return true
     }
 }
 
@@ -798,6 +890,12 @@ extension XCUIApplication {
 }
 
 extension XCUIElement {
+    /// Waits up to `timeout` for `predicate` (an `NSPredicate` format) to hold for the element.
+    func wait(until predicate: String, timeout: TimeInterval) -> Bool {
+        XCTWaiter().wait(for: [XCTNSPredicateExpectation(predicate: NSPredicate(format: predicate), object: self)],
+                         timeout: timeout) == .completed
+    }
+
     func waitForEnabled(timeout: TimeInterval) -> Bool {
         let predicate = NSPredicate(format: "isEnabled == true")
         return XCTWaiter().wait(for: [XCTNSPredicateExpectation(predicate: predicate, object: self)],

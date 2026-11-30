@@ -198,6 +198,24 @@ extension OpenDocumentsTests {
         try await tearDown(browser, window, documents: [document])
     }
 
+    /// iOS 17's window (the browser at its root, no `documentVC`): going to the background reaches the
+    /// presented archive's screen (`backgroundings`, which stops the Info sheet's checksum).
+    @Test(.timeLimit(.minutes(1))) func browserWindowGoingToTheBackgroundCountsOnThePresentedScreen() async throws {
+        let scene = try #require(UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first)
+        let a = try Fixture.copy("zip/deflate.zip")
+        let (browser, window) = try await hostedBrowser()
+        browser.present(documentAt: a, animated: false)
+        try await waitUntil { settled(browser) && documentController(of: browser)?.screenState != nil }
+        let document = try #require(browser.presentedDocument)
+        let state = try #require(documentController(of: browser)?.screenState)
+        let delegate = SceneDelegate()
+        delegate.browser = browser
+        #expect(state.backgroundings == 0)
+        delegate.sceneDidEnterBackground(scene)
+        #expect(state.backgroundings == 1)
+        try await tearDown(browser, window, documents: [document])
+    }
+
     /// A transition coordinator that doesn't queue the completion (`animate`
     /// returns false) may never call it: the step after the transition (a close's dismissal
     /// retry, a held file) runs anyway, and once whichever way it comes.

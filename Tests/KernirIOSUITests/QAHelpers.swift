@@ -158,6 +158,13 @@ extension XCUIApplication {
         XCTFail("\(element) kept moving or never became hittable", file: file, line: line)
     }
 
+    /// The title menu of the level titled `name` (a folder, or the archive's name at the root): its label is
+    /// "<name>, Actions Menu" on some systems and just "<name>" on others (iOS 27 iPhone).
+    func titleMenu(_ name: String) -> XCUIElement {
+        navigationBars.buttons.matching(NSPredicate(format: "label == %@ OR label == %@",
+                                                    name, "\(name), Actions Menu")).firstMatch
+    }
+
     /// Waits until one of `elements` exists and returns its index, or nil on timeout.
     func waitForAny(_ elements: [XCUIElement], timeout: TimeInterval = 10) -> Int? {
         let deadline = Date().addingTimeInterval(timeout)
@@ -166,5 +173,18 @@ extension XCUIApplication {
             _ = elements[0].waitForExistence(timeout: 0.25)
         } while Date() < deadline
         return elements.firstIndex(where: \.exists)
+    }
+}
+
+extension XCUIElement {
+    /// The back button in this element (the app, a sheet's root). The named lookup searches all
+    /// navigation bars for "BackButton", which iOS 18 and later give it. iOS 17 gives the app's back
+    /// button no identifier (its label is the parent's title, e.g. "Documents" at an archive's root),
+    /// so only there does it fall back to the first bar's first button. Not for the system Files
+    /// picker, whose bar may lead with Cancel.
+    var backButton: XCUIElement {
+        let named = navigationBars.buttons["BackButton"].firstMatch
+        if ProcessInfo.processInfo.operatingSystemVersion.majorVersion >= 18 { return named }
+        return navigationBars.firstMatch.buttons.element(boundBy: 0)
     }
 }

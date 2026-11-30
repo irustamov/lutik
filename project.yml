@@ -21,12 +21,16 @@ settings:
     SWIFT_EMIT_LOC_STRINGS: YES
     LOCALIZATION_PREFERS_STRING_CATALOGS: YES
 packages:
+  Sparkle:
+    url: https://github.com/sparkle-project/Sparkle
+    revision: ab7d71291238df6e0492143b120c9b696a35f603   # 2.10.1 (tag commit)
   KernirCore:
     path: Packages/KernirCore
 
-targets:
-  # ---- macOS app ----
-  KernirMac:
+# Shared body of the two Mac app targets: KernirMac (App Store) and KernirMacDirect (GitHub DMG with Sparkle).
+# XcodeGen merges a target onto its templates: dictionaries merge key by key, arrays append, scalars replace.
+targetTemplates:
+  KernirMacApp:
     type: application
     platform: macOS
     sources:
@@ -34,8 +38,6 @@ targets:
       - App/macOS
       - path: THIRD_PARTY_NOTICES.md
         buildPhase: resources
-    scheme:
-      testTargets: [KernirMacTests]
     dependencies:
       - package: KernirCore
       - target: KernirQuickLookMac
@@ -361,6 +363,89 @@ targets:
         Debug:
           KERNIR_BUNDLE_ID_SUFFIX: .dev
 
+targets:
+  # ---- macOS app (App Store build) ----
+  KernirMac:
+    templates: [KernirMacApp]
+    scheme:
+      testTargets: [KernirMacTests]
+
+  # ---- macOS app, GitHub (Developer ID) build with Sparkle updates ----
+  KernirMacDirect:
+    templates: [KernirMacApp]
+    scheme:   # per-target, so it doesn't inherit KernirMacTests (TEST_HOST is KernirMac's Lutik.app)
+      testTargets: [KernirMacDirectTests]
+    dependencies:
+      - package: Sparkle
+    info:
+      path: App/macOSDirect/Info.plist
+      properties:
+        SUFeedURL: https://lutik.io/appcast.xml
+        SUPublicEDKey: vJdp70QBs9JbG4bPANYanyh3X9YebmH7KoFcovzTvZE=
+        SUScheduledCheckInterval: 86400
+        SUEnableAutomaticChecks: true
+        SUAutomaticallyUpdate: false
+        # No "Automatically download and install" checkbox in Sparkle's alert: Settings could not undo it.
+        SUAllowsAutomaticUpdates: false
+        SUEnableSystemProfiling: false
+        SUEnableInstallerLauncherService: true
+        SUEnableDownloaderService: true
+    entitlements:
+      path: App/macOSDirect/KernirMacDirect.entitlements
+      properties:
+        com.apple.security.temporary-exception.mach-lookup.global-name:
+          - $(PRODUCT_BUNDLE_IDENTIFIER)-spks
+          - $(PRODUCT_BUNDLE_IDENTIFIER)-spki
+    settings:
+      base:
+        SWIFT_ACTIVE_COMPILATION_CONDITIONS: $(inherited) KERNIR_UPDATES
+        # Both targets build Lutik.app. Every action (build, build-for-testing, analyze, clean, docbuild, installapi...)
+        # gets its own products dir <config>-direct, so a KernirMac build after a Direct build in one DerivedData doesn't
+        # keep the Sparkle-linked binary and Frameworks/ (S0 spike, hazard d). A Direct clean still wipes KernirMac's
+        # Release/Lutik.app too (seen on a test Mac): the new build system's clean removes the whole build folder.
+        # Only ACTION=install and ACTION=archive keep the shared dir (Xcode may report either ACTION for an
+        # archive, and plain `xcodebuild install` uses install): archives are per scheme already, and a second dir puts
+        # Sparkle's xcframework signature into the archive twice (error). Plain
+        # `xcodebuild install` (not archive) is not per scheme: KernirMac and KernirMacDirect installs share that dir.
+        # The release scripts only archive; check-appstore-bundle.sh (no Sparkle in the App Store app) is the backstop.
+        # Search paths are quoted so a DerivedData path with a space stays one entry.
+        CONFIGURATION_BUILD_DIR: $(KERNIR_DIRECT_DIR_$(ACTION):default=$(KERNIR_DIRECT_DIR))
+        KERNIR_DIRECT_DIR: $(KERNIR_SHARED_PRODUCTS_DIR)-direct
+        KERNIR_DIRECT_DIR_install: $(KERNIR_SHARED_PRODUCTS_DIR)
+        KERNIR_DIRECT_DIR_archive: $(KERNIR_SHARED_PRODUCTS_DIR)
+        # KernirCore (SPM) still builds into the shared products dir: find its module and objects there.
+        KERNIR_SHARED_PRODUCTS_DIR: $(BUILD_DIR)/$(CONFIGURATION)$(EFFECTIVE_PLATFORM_NAME)
+        SWIFT_INCLUDE_PATHS: $(inherited) "$(KERNIR_SHARED_PRODUCTS_DIR)"
+        FRAMEWORK_SEARCH_PATHS: $(inherited) "$(KERNIR_SHARED_PRODUCTS_DIR)"
+        LIBRARY_SEARCH_PATHS: $(inherited) "$(KERNIR_SHARED_PRODUCTS_DIR)"
+
+  # Hosted by KernirMacDirect's Lutik.app in its own products dir (<config>-direct, above): Sparkle, the
+  # SU* keys, Check for Updates… and Settings > Updates. KernirMacTests checks the App Store app has none.
+  KernirMacDirectTests:
+    type: bundle.unit-test
+    platform: macOS
+    sources:
+      - Tests/KernirMacDirectTests
+      # KernirMacTests' principal class: turns window frame autosaving off before any test runs.
+      - Tests/KernirMacTests/Support/TestBundleSetup.swift
+    dependencies:
+      # No KernirCore or Sparkle: the host app's copies through BUNDLE_LOADER (as KernirMacTests).
+      - target: KernirMacDirect
+    settings:
+      base:
+        GENERATE_INFOPLIST_FILE: YES
+        PRODUCT_BUNDLE_IDENTIFIER: com.kernir.app.direct.tests
+        # Support/TestBundleSetup.swift (shared with KernirMacTests): no window frame autosaving in tests.
+        INFOPLIST_KEY_NSPrincipalClass: KernirMacTestsSetup
+        # Built next to its host: Xcode wants TEST_HOST's PlugIns inside the test target's build dir.
+        # KernirCore and Sparkle (SPM) stay in the shared products dir: find their modules there.
+        CONFIGURATION_BUILD_DIR: $(KERNIR_SHARED_PRODUCTS_DIR)-direct
+        KERNIR_SHARED_PRODUCTS_DIR: $(BUILD_DIR)/$(CONFIGURATION)$(EFFECTIVE_PLATFORM_NAME)
+        TEST_HOST: $(BUILT_PRODUCTS_DIR)/Lutik.app/Contents/MacOS/Lutik
+        BUNDLE_LOADER: $(TEST_HOST)
+        SWIFT_INCLUDE_PATHS: $(inherited) "$(KERNIR_SHARED_PRODUCTS_DIR)"
+        FRAMEWORK_SEARCH_PATHS: $(inherited) "$(KERNIR_SHARED_PRODUCTS_DIR)"
+
   KernirMacTests:
     type: bundle.unit-test
     platform: macOS
@@ -478,6 +563,12 @@ targets:
               - org.python.wheel
               - org.nuget.package
               - com.microsoft.vsix
+        UTExportedTypeDeclarations:
+          # The Lutik item Copy and Cut put on the pasteboard (ArchiveClipboard.typeIdentifier), declared
+          # so the system paste control (PasteButton, ＋ > Paste) enables for it and hands it over.
+          - UTTypeIdentifier: com.kernir.app.archive-items
+            UTTypeDescription: Lutik Archive Items
+            UTTypeConformsTo: [public.data]
         UTImportedTypeDeclarations:
           - UTTypeIdentifier: com.rarlab.rar-archive
             UTTypeDescription: RAR Archive
@@ -594,7 +685,7 @@ targets:
   KernirQuickLookMac:
     type: app-extension
     platform: macOS
-    sources: [Extensions/QuickLookMac, Extensions/Shared]
+    sources: [Extensions/QuickLookMac, Extensions/Shared, App/Shared/NestedArchive.swift, App/Shared/KernirDocumentTypes.swift]
     dependencies:
       - package: KernirCore
     info:
@@ -683,7 +774,7 @@ targets:
   KernirQuickLookIOS:
     type: app-extension
     platform: iOS
-    sources: [Extensions/QuickLookIOS, Extensions/Shared]
+    sources: [Extensions/QuickLookIOS, Extensions/Shared, App/Shared/NestedArchive.swift, App/Shared/KernirDocumentTypes.swift]
     dependencies:
       - package: KernirCore
       # Without it the appex crashes at connection time ("Unable to find NSExtensionContextClass").
@@ -828,7 +919,7 @@ targets:
   KernirQuickLookTests:
     type: bundle.unit-test
     platform: macOS
-    sources: [Extensions/Shared, Extensions/QuickLookMac/ArchivePreviewView.swift, Extensions/QuickLookMac/PreviewViewController.swift, Extensions/ThumbnailShared/ThumbnailArt.swift, Extensions/ThumbnailShared/ThumbnailReplyFlavor.swift, Tests/QuickLookTests]
+    sources: [Extensions/Shared, App/Shared/NestedArchive.swift, App/Shared/KernirDocumentTypes.swift, Extensions/QuickLookMac/ArchivePreviewView.swift, Extensions/QuickLookMac/PreviewViewController.swift, Extensions/ThumbnailShared/ThumbnailArt.swift, Extensions/ThumbnailShared/ThumbnailReplyFlavor.swift, Tests/QuickLookTests]
     dependencies:
       - package: KernirCore
     settings:

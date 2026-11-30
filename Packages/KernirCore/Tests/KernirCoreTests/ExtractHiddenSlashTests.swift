@@ -114,7 +114,7 @@ struct ExtractHiddenSlashTests {
         let out = ExtractNoOverwriteTests.dest()
         let foreign = out.appendingPathComponent("d")
         #expect(throws: ExtractionConflictError(paths: ["d"])) {
-            try r.extractEntries(selection: nil, to: out, progress: nil, afterClaim: { dest in
+            try r.extractEntries(selection: nil, to: out, progress: nil, drainCompressedTrailer: true, afterClaim: { dest in
                 if dest == path { ExtractNoOverwriteTests.writeForeign(at: foreign) }
             })
         }

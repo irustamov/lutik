@@ -138,10 +138,10 @@ private extension XCUIApplication {
     /// Returns whether the archive is open; false without waiting if the pick found the folder empty
     /// (`pickInLaunchBrowser` has failed then), so only that one issue is recorded.
     func reopenFinderZip(file: StaticString = #filePath, line: UInt = #line) -> Bool {
-        navigationBars.buttons["BackButton"].firstMatch.tap()
+        backButton.tap()
         XCTAssertTrue(row("Project").waitForExistence(timeout: 5), "back at the root", file: file, line: line)
-        navigationBars.buttons["BackButton"].firstMatch.tap()
-        XCTAssertTrue(waitForLaunchBrowserInFront(timeout: 10), debugDescription, file: file, line: line)
+        backButton.tap()
+        XCTAssertTrue(waitForBrowserInFront(timeout: 10), debugDescription, file: file, line: line)
         pickInLaunchBrowser("macos-finder.zip", file: file, line: line)
         if staticTexts["Folder is Empty"].firstMatch.exists { return false }
         waitForArchive(row("Project"), file: file, line: line)

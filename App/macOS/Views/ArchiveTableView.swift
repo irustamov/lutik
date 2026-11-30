@@ -96,6 +96,10 @@ struct ArchiveTableView: View {
                     .disabled(!actions.canOpen(paths))
                 Button("Open") { actions.open(paths) }
                     .disabled(!actions.canOpen(paths))
+                if rowMenu.showsOpenWithDefaultApp {
+                    Button("Open With Default App") { actions.openInDefaultApp(rowMenu.openWithPaths) }
+                        .disabled(!rowMenu.canOpen)
+                }
                 if rowMenu.showsOpenWith {
                     OpenWithMenu(menu: rowMenu, actions: actions)
                 }

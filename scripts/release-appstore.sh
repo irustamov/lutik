@@ -117,6 +117,8 @@ elif [ "$OFFLINE" -eq 0 ]; then
   rm -rf "$OUT_DIR"
 fi
 
+CHECKER="${KERNIR_BUNDLE_CHECKER:-$SCRIPT_DIR/check-appstore-bundle.sh}"
+
 if [ "$OFFLINE" -eq 1 ]; then
   log "archiving $SCHEME $VERSION ($BUILD_NUMBER) offline (ad-hoc signing)"
   $XCODEBUILD archive -quiet \
@@ -127,7 +129,6 @@ if [ "$OFFLINE" -eq 1 ]; then
     -derivedDataPath "$BUILD/DerivedData" \
     MARKETING_VERSION="$VERSION" CURRENT_PROJECT_VERSION="$BUILD_NUMBER" \
     CODE_SIGN_STYLE=Manual CODE_SIGN_IDENTITY=- DEVELOPMENT_TEAM= >&2
-  CHECKER="${KERNIR_BUNDLE_CHECKER:-$SCRIPT_DIR/check-appstore-bundle.sh}"
   rc=0
   "$CHECKER" --platform "$PLATFORM" "$ARCHIVE/Products/Applications/$APP_NAME.app" || rc=$?
   exit "$rc"
@@ -143,6 +144,11 @@ $XCODEBUILD archive -quiet \
   -derivedDataPath "$BUILD/DerivedData" \
   MARKETING_VERSION="$VERSION" CURRENT_PROJECT_VERSION="$BUILD_NUMBER" \
   DEVELOPMENT_TEAM="$TEAM_ID" $AUTH >&2
+
+# Backstop (#9): no Sparkle / SU* keys in the App Store app, checked before anything is exported or uploaded.
+log "checking the archived app bundle"
+"$CHECKER" --platform "$PLATFORM" "$ARCHIVE/Products/Applications/$APP_NAME.app" >&2 \
+  || die "bundle check failed for the archived app (see FAIL lines above); nothing was exported or uploaded"
 
 if [ "$UPLOAD" -eq 1 ]; then
   log "exporting and uploading $PLATFORM build to App Store Connect"

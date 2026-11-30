@@ -55,12 +55,12 @@ extension ArchiveActions {
         return state
     }
 
-    /// The window can take a promise write now: no progress sheet (a save, an extraction, a write),
-    /// no other sheet attached, no failure alert unanswered. A window that is gone has nothing to
-    /// wait for: the write runs and fails.
+    /// The window can take a promise write now: no operation running (a save, an extraction, a write, a nested
+    /// archive's open still waiting for its sheet: `isBusy`), no other sheet attached, no failure alert unanswered.
+    /// A window that is gone has nothing to wait for: the write runs and fails.
     private var canStartFilePromiseWrite: Bool {
         guard let document else { return true }
-        return document.state.progress == nil && window?.attachedSheet == nil && filePromiseState.pendingAlerts == 0
+        return !document.state.isBusy && window?.attachedSheet == nil && filePromiseState.pendingAlerts == 0
     }
 
     /// Called with each failure alert just before it is begun on the window. Only tests set it: an

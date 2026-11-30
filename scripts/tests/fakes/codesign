@@ -2,6 +2,14 @@
 # Fake `codesign` for tests. Never signs anything. Logs argv; for display mode (-d...) prints what the
 # real tool prints: Authority= lines only at verbosity >= 2 (-dvv, -v -v, --verbose=2), as real codesign does
 # (plain -dv prints none). FAKE_CODESIGN_AUTHORITY overrides the first Authority line.
+# FAKE_CODESIGN_ENTITLEMENTS: a plist file printed for --entitlements display (default: app-sandbox only).
+# FAKE_CODESIGN_VERIFY_FAIL: --verify exits 1 for a path ending in this suffix.
+# Display mode also prints Timestamp= (secure timestamp) at verbosity >= 2 and flags=0x10000(runtime).
+# FAKE_CODESIGN_BAD_SUFFIX + FAKE_CODESIGN_BAD (authority|runtime|timestamp): for a displayed path ending in
+# the suffix, print an Apple Development authority, no runtime flag, or no Timestamp= line.
+# FAKE_CODESIGN_ADHOC=1: print an ad hoc signature instead (flags=0x2(adhoc), Signature=adhoc, no Authority=,
+# no Timestamp=, TeamIdentifier=not set). FAKE_CODESIGN_FLAGS overrides the flags=, for a displayed path ending
+# in FAKE_CODESIGN_FLAGS_SUFFIX when that is set, else for every path.
 printf 'codesign %s\n' "$*" >> "${FAKE_LOG:-/dev/null}"
 display=0; verbose=0; ents=0
 for a in "$@"; do
@@ -15,20 +23,47 @@ for a in "$@"; do
         v="${f//[^v]/}"; verbose=$((verbose + ${#v})) ;;
   esac
 done
-[ "$display" = 1 ] || exit 0
+if [ "$display" = 0 ]; then
+  case " $* " in
+    *" --verify "*)
+      if [ -n "${FAKE_CODESIGN_VERIFY_FAIL:-}" ]; then
+        last="${*: -1}"
+        case "$last" in *"$FAKE_CODESIGN_VERIFY_FAIL") echo "$last: invalid signature (fake)" >&2; exit 1 ;; esac
+      fi ;;
+  esac
+  exit 0
+fi
 if [ "$ents" = 1 ]; then
+  if [ -n "${FAKE_CODESIGN_ENTITLEMENTS:-}" ]; then cat "$FAKE_CODESIGN_ENTITLEMENTS"; exit 0; fi
   printf '<?xml version="1.0" encoding="UTF-8"?>\n<plist><dict><key>com.apple.security.app-sandbox</key><true/></dict></plist>\n'
   exit 0
+fi
+bad=""
+if [ -n "${FAKE_CODESIGN_BAD_SUFFIX:-}" ]; then
+  case "${*: -1}" in *"$FAKE_CODESIGN_BAD_SUFFIX") bad="${FAKE_CODESIGN_BAD:-}" ;; esac
+fi
+authority="${FAKE_CODESIGN_AUTHORITY:-Developer ID Application: Fake Owner (Q42GSJXJKF)}"
+[ "$bad" != authority ] || authority="Apple Development: Someone (ABCDE12345)"
+flags="0x10000(runtime)"; [ "$bad" != runtime ] || flags="0x0(none)"
+[ "${FAKE_CODESIGN_ADHOC:-}" != 1 ] || flags="0x2(adhoc)"
+if [ -n "${FAKE_CODESIGN_FLAGS:-}" ]; then
+  case "${*: -1}" in *"${FAKE_CODESIGN_FLAGS_SUFFIX:-}") flags="$FAKE_CODESIGN_FLAGS" ;; esac
 fi
 {
   echo "Executable=/fake/Lutik.app/Contents/MacOS/Lutik"
   echo "Identifier=io.lutik.Lutik"
   echo "Format=app bundle with Mach-O universal (x86_64 arm64)"
-  echo "CodeDirectory v=20500 size=1000 flags=0x10000(runtime) hashes=30+7 location=embedded"
+  echo "CodeDirectory v=20500 size=1000 flags=$flags hashes=30+7 location=embedded"
+  if [ "${FAKE_CODESIGN_ADHOC:-}" = 1 ]; then
+    echo "Signature=adhoc"
+    echo "TeamIdentifier=not set"
+    exit 0
+  fi
   if [ "$verbose" -ge 2 ]; then
-    echo "Authority=${FAKE_CODESIGN_AUTHORITY:-Developer ID Application: Fake Owner (Q42GSJXJKF)}"
+    echo "Authority=$authority"
     echo "Authority=Developer ID Certification Authority"
     echo "Authority=Apple Root CA"
+    [ "$bad" = timestamp ] || echo "Timestamp=16 Nov 2026 at 22:00:00"
   fi
   echo "TeamIdentifier=Q42GSJXJKF"
 } >&2

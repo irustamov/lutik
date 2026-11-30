@@ -32,15 +32,18 @@ extension LibArchiveReader {
             }
             selection = set
         }
-        try extractEntries(selection: selection, to: directory, progress: progress)
+        try extractEntries(selection: selection, to: directory, progress: progress, drainCompressedTrailer: true)
     }
 
     /// Synchronous core, shared with the temporary-file cache. `selection` holds normalized paths; nil
     /// extracts everything. The whole loop runs inside one `withUTF8CType` with no suspension points,
-    /// so `Task.isCancelled` reads the calling task's state. `afterClaim` (tests only) runs once a
+    /// so `Task.isCancelled` reads the calling task's state. `drainCompressedTrailer`: after the last wanted
+    /// entry of a single compressed stream, read on to the stream's end so its check runs (see below); true for
+    /// `extract` into a user's folder, false for the temporary-file cache (previews, opens and nested drill-in
+    /// read one entry, and `open` already read the stream to its end). `afterClaim` (tests only) runs once a
     /// destination has passed its write-time check, before anything is created there.
     func extractEntries(selection: Set<String>?, to directory: URL, progress: ArchiveProgressHandler?,
-                        afterClaim: ((String) -> Void)? = nil) throws {
+                        drainCompressedTrailer: Bool, afterClaim: ((String) -> Void)? = nil) throws {
         let entryByPath = Dictionary(uniqueKeysWithValues: entries.map { ($0.path, $0) })
         if let selection {
             for p in selection.sorted() where entryByPath[p] == nil { throw ArchiveError.entryNotFound(p) }
@@ -152,9 +155,10 @@ extension LibArchiveReader {
 
             var remaining = Set(wanted.keys).union(hardlinks.targetPath.keys)
             var ordinal = 0
+            var atEnd = false
             while !remaining.isEmpty {
                 if Task.isCancelled { throw ArchiveError.cancelled }
-                guard let entry = try session.nextHeader() else { break }
+                guard let entry = try session.nextHeader() else { atEnd = true; break }
                 defer { ordinal += 1 }
                 guard remaining.remove(ordinal) != nil else { continue }
 
@@ -299,6 +303,39 @@ extension LibArchiveReader {
                 }
                 doneUnits += destinations.count
                 report(currentPath)
+            }
+
+            // A compressed stream's own check (gzip CRC32 and ISIZE, bzip2's stream CRC, the xz index and footer)
+            // follows the last header. Kernir patches 0006/0028 read the stream to its end at the format's end of
+            // archive, so after the last wanted entry the remaining headers and their data are read (nothing
+            // written) until then: a damaged end fails the extraction like a damaged entry, before it reports
+            // success. `open` read the stream to its end too, so this matters only for a file changed in place
+            // since (same stamp). Unfiltered formats (zip, 7z, RAR) keep stopping at the last wanted entry: they
+            // seek and check each entry's data. Data is read block by block, so cancellation is checked per block
+            // as in the loop above. Same header bound as the listing walk: a file that now has more headers than
+            // it had at open changed on disk. Skipped when no header was read.
+            if drainCompressedTrailer, !atEnd, ordinal > 0, !session.filterCodes.isEmpty {
+                while true {
+                    if Task.isCancelled { throw ArchiveError.cancelled }
+                    guard let entry = try session.nextHeader() else { break }
+                    guard ordinal < NestingLimits.standard.maxEntries else { throw ArchiveError.io("archive changed on disk") }
+                    ordinal += 1
+                    // A folder has no data; a link or device usually has none, and asking for it fails in some
+                    // readers: nextHeader skips whatever is left, and a reader left unusable fails it.
+                    guard (archive_entry_filetype(entry) & mode_t(S_IFMT)) == mode_t(S_IFREG) else { continue }
+                    let encrypted = archive_entry_is_data_encrypted(entry) != 0 || archive_entry_is_encrypted(entry) != 0
+                    while true {
+                        if Task.isCancelled { throw ArchiveError.cancelled }
+                        let block: (buffer: UnsafeRawBufferPointer, offset: Int64)?
+                        do throws(ArchiveError) {
+                            block = try session.readBlock()
+                        } catch {
+                            throw readFailure(error, format: format, encrypted: encrypted,
+                                              hasPassphrase: session.hasPassphrase, zipStrongEncryption: zipStrongEncryption)
+                        }
+                        guard block != nil else { break }
+                    }
+                }
             }
 
             // Closing applies the deferred directory times and permissions.

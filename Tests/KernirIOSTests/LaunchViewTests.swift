@@ -280,6 +280,9 @@ import UIKit
         try #require(nav.presentedViewController === other, "the other controller never came up")
         let welcome = welcomeSheet(defaults)
         SceneDelegate.presentWelcome(welcome, overLaunchViewOf: docVC)
+        // UIKit may hold the present back a moment (a transition elsewhere in the scene, such as the
+        // last test's sheet going away, still ending); it comes up then, over the top of the chain.
+        try await waitUntil { other.presentedViewController === welcome }
         #expect(other.presentedViewController === welcome)
         try await waitUntil { !welcome.isBeingPresented }
         try await tearDown(window, docVC, nil)

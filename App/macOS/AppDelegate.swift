@@ -38,6 +38,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         ArchiveActions.sweepClipboardExports()
         // Drag-out folders (`ArchiveDragOutFiles`) a crashed run left, once old; none while tests host the app.
         ArchiveDragOutFolders.removeLeftovers()
+        // Open With copies (`OpenedFiles`) a crashed run left, once a day old: in their folder of the per-user cache
+        // folder only (the container's temporary folder is the OS's to purge, and holds other features' folders);
+        // none while tests host the app.
+        if !PreviewLeftoverSweeper.isHostedByTests {
+            if let openWith = OpenedFiles.openWithFolder { OpenedFiles.removeLeftovers(in: openWith) }
+        }
         // An open request (from Finder too) counts as soon as it arrives, while its document
         // still loads with no window, so a queue draining then doesn't quit under it.
         documents.willOpenDocument = { [weak self] in
@@ -218,7 +224,24 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     /// the user has used the app since (a document or a window opened, an open request, a menu
     /// bar action, a Dock click): the quit rule after the Services' jobs
     /// (`ServicesJobQueue.shouldQuit`) reads it. Readable for `OpenRequestQuitRuleTests`.
-    private(set) var launchFlag = ServicesLaunchFlag()
+    private(set) var launchFlag = ServicesLaunchFlag() {
+        didSet { startUpdaterIfUsed() }
+    }
+
+    #if KERNIR_UPDATES
+    /// Launch has finished: the updater may start (`startUpdaterIfUsed`).
+    private var updaterMayStart = false
+    #endif
+
+    /// The GitHub build's updater starts when launch finishes, unless the launch is only a
+    /// Service's: then when the user first uses the app (`UpdaterController.startsUpdater`).
+    private func startUpdaterIfUsed() {
+        #if KERNIR_UPDATES
+        guard updaterMayStart else { return }
+        let flag = launchFlag
+        MainActor.assumeIsolated { UpdaterController.shared.startAtLaunch(flag) }
+        #endif
+    }
 
     /// The menu goes in after launch: while launching, NSDocumentController inserts its own
     /// Open Recent item into a menu that lacks AppKit's (private) recent-documents marker,
@@ -226,6 +249,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     func applicationDidFinishLaunching(_ notification: Notification) {
         NSApp.mainMenu = MainMenu.make()
         let isDefault = ServicesProvider.isDefaultLaunch(notification.userInfo)
+        #if KERNIR_UPDATES
+        updaterMayStart = true
+        #endif
+        // Starts the updater too, unless the launch is only a Service's (`startUpdaterIfUsed`).
         launchFlag.finishLaunching(isDefault: isDefault)
         // The next main-queue turn, once launch's open requests are in (`WelcomeLaunch`).
         DispatchQueue.main.async { [weak self] in

@@ -200,13 +200,17 @@ def record(rel, fmt, entries, *, open_="ok", extract="ok", password=None, encryp
            extract_without_password=None, wrong_password=None, extract_expect=None, detect="same",
            extract_with_wrong_password=None, tags=(), notes="", source="generated", mtime=None,
            complete=True, entry_count=None, volumes=None, comment=None, entry_comments=None,
-           mac_metadata=None):
+           mac_metadata=None, test=None, test_failures=None):
     """open_/extract: "ok", an ArchiveError case name, "error" (any ArchiveError) or "any"
-    (must not crash or hang). See docs/qa/fixtures.md for every field."""
+    (must not crash or hang). test: test(progress:) after open(password:), "ok" by default when extract is
+    "ok"; else "damaged" (test_failures: {path: ArchiveError case}), "notChecked" or the case thrown.
+    See docs/qa/fixtures.md for every field."""
     if complete and entry_count is None:
         entry_count = len(entries)
-    # Only multi-volume rows carry "volumes", and only rows that set them carry "comment", "entryComments"
-    # and "macMetadata": an unchanged row keeps its committed bytes (main()).
+    if test is None and extract == "ok":
+        test = "ok"
+    # Only multi-volume rows carry "volumes", and only rows that set them carry "test", "testFailures",
+    # "comment", "entryComments" and "macMetadata": an unchanged row keeps its committed bytes (main()).
     FIXTURES.append(({"volumes": volumes} if volumes else {}) | {
         "file": rel,
         "format": fmt,
@@ -226,8 +230,8 @@ def record(rel, fmt, entries, *, open_="ok", extract="ok", password=None, encryp
         "tags": list(tags),
         "notes": notes,
         "source": source,
-    } | {k: v for k, v in (("comment", comment), ("entryComments", entry_comments),
-                           ("macMetadata", mac_metadata)) if v is not None})
+    } | {k: v for k, v in (("test", test), ("testFailures", test_failures), ("comment", comment),
+                           ("entryComments", entry_comments), ("macMetadata", mac_metadata)) if v is not None})
 
 
 def out(rel) -> Path:
@@ -1176,10 +1180,29 @@ def build_showcase():
 # MARK: - Corrupted and hostile
 
 
+def build_damaged_midway():
+    """A fatal data error mid-archive: the listing (central directory, local headers) is complete, but the
+    deflate stream of docs/notes.txt starts with the invalid block type 3, so zlib fails, libarchive returns
+    ARCHIVE_FATAL and nothing after it can be read: a test reports it plus "not checked" entries."""
+    midway = bytearray((OUT / "zip/deflate.zip").read_bytes())
+    at = midway.index(b"docs/notes.txt") - 30  # its local header: local headers precede the central directory
+    name_len, extra_len = struct.unpack("<HH", midway[at + 26:at + 30])
+    assert midway[at:at + 4] == b"PK\x03\x04" and midway[at + 30:at + 30 + name_len] == b"docs/notes.txt"
+    midway[at + 30 + name_len + extra_len] |= 0x06  # BTYPE = 11 (reserved)
+    out("corrupt/damaged-midway.zip").write_bytes(bytes(midway))
+    entries = [e for e in BASIC.manifest_entries() if e["path"] != "docs/notes.txt"]
+    entries.append({"path": "docs/notes.txt", "dir": False, "size": 20_000, "corruptData": True})
+    record("corrupt/damaged-midway.zip", "zip", entries, extract="corrupted", test="notChecked",
+           test_failures={"docs/notes.txt": "corrupted"}, tags=["corrupt"], source="derived from zip/deflate.zip",
+           notes="zip/deflate.zip with the first deflate block of docs/notes.txt given block type 3: the listing "
+                 "is complete, reading it fails fatally (zlib data error), so a test reports it damaged and the "
+                 "entries after it as not checked.")
+
+
 def build_hostile():
     deflate = (OUT / "zip/deflate.zip").read_bytes()
     out("corrupt/truncated.zip").write_bytes(deflate[: len(deflate) * 6 // 10])
-    record("corrupt/truncated.zip", "zip", [], open_="any", extract="any", complete=False,
+    record("corrupt/truncated.zip", "zip", [], open_="any", extract="any", complete=False, test="corrupted",
            tags=["corrupt"], notes="zip/deflate.zip cut at 60%: central directory gone. Must not crash or hang; "
                                    "an error or a partial (streamed) listing are both acceptable.")
 
@@ -1190,25 +1213,31 @@ def build_hostile():
     entries = [e for e in BASIC.manifest_entries() if e["path"] != "docs/notes.txt"]
     entries.append({"path": "docs/notes.txt", "dir": False, "size": 20_000, "corruptData": True})
     record("corrupt/bad-crc.zip", "zip", entries, extract="corrupted", tags=["corrupt"],
+           test="damaged", test_failures={"docs/notes.txt": "corrupted"},
            notes="One flipped byte in stored docs/notes.txt: listing is fine, extracting it must fail "
                  "with corrupted (CRC mismatch), never silently write bad data.")
+
+    build_damaged_midway()
 
     for src, rel, fmt in (("7z/lzma2.7z", "corrupt/truncated.7z", "sevenZip"),
                           ("tar/basic.tar.gz", "corrupt/truncated.tar.gz", "tarGzip"),
                           ("tar/basic.tar.xz", "corrupt/truncated.tar.xz", "tarXz")):
         data = (OUT / src).read_bytes()
         out(rel).write_bytes(data[: len(data) // 2])
-        record(rel, fmt, [], open_="any", extract="any", complete=False, tags=["corrupt"],
+        record(rel, fmt, [], open_="any", extract="any", complete=False, tags=["corrupt"], test="corrupted",
                notes=f"{src} cut in half. Must not crash or hang.")
 
     out("corrupt/zero-bytes.zip").write_bytes(b"")
     record("corrupt/zero-bytes.zip", None, [], open_="unsupportedFormat", extract="any", detect=None,
+           test="unsupportedFormat",
            tags=["corrupt"], notes="Empty file with .zip extension.")
     out("corrupt/random.zip").write_bytes(blob(4096, "garbage"))
     record("corrupt/random.zip", None, [], open_="unsupportedFormat", extract="any", detect=None,
+           test="unsupportedFormat",
            tags=["corrupt"], notes="Random bytes with a .zip extension.")
     out("corrupt/text.zip").write_bytes(b"This is not an archive.\n" * 10)
     record("corrupt/text.zip", None, [], open_="unsupportedFormat", extract="any", detect=None,
+           test="unsupportedFormat",
            tags=["corrupt"], notes="Plain text with a .zip extension.")
 
     sha = lambda b: hashlib.sha256(b).hexdigest()
@@ -1220,7 +1249,7 @@ def build_hostile():
     record("traversal/zip-dotdot.zip", "zip",
            [f("ok.txt", b"ok\n"), f("evil.txt", evil), {"path": "a", "dir": True}, f("a/evil2.txt", evil),
             f("abs-evil.txt", evil)],
-           complete=False, extract="any", extract_expect="confined", tags=["traversal"],
+           complete=False, extract="any", extract_expect="confined", test="ok", tags=["traversal"],
            notes="Raw names ../evil.txt, a/../../evil2.txt, /abs-evil.txt, ..\\win-evil.txt. KernirCore normalizes by "
                  "dropping '..' and leading '/'; the backslash name is not asserted. extract(nil) must write "
                  "nothing outside the destination.")
@@ -1244,7 +1273,7 @@ def build_hostile():
            [{"path": "ok.txt", "dir": False, "size": 3, "sha256": sha(b"ok\n")},
             {"path": "evil.txt", "dir": False, "size": len(evil), "sha256": sha(evil)},
             {"path": "abs-evil.txt", "dir": False, "size": len(evil), "sha256": sha(evil)}],
-           extract="any", extract_expect="confined", tags=["traversal"],
+           extract="any", extract_expect="confined", test="ok", tags=["traversal"],
            notes="../ and absolute members. Nothing may land outside the destination.")
 
     buf = io.BytesIO()
@@ -1257,7 +1286,7 @@ def build_hostile():
     out("traversal/tar-symlink-escape.tar").write_bytes(buf.getvalue())
     record("traversal/tar-symlink-escape.tar", "tar",
            [{"path": "ok.txt", "dir": False, "size": 3, "sha256": sha(b"ok\n")}],
-           extract="any", extract_expect="confined", complete=False, tags=["traversal", "symlink"],
+           extract="any", extract_expect="confined", complete=False, test="ok", tags=["traversal", "symlink"],
            notes="Symlink to ../.. (and /tmp), then a file written through it. extract must not follow it out "
                  "(libarchive ARCHIVE_EXTRACT_SECURE_SYMLINKS | _SECURE_NODOTDOT | _SECURE_NOABSOLUTEPATHS).")
 
@@ -1275,6 +1304,19 @@ def build_hostile():
 
 # MARK: - Third-party samples (libarchive test suite, BSD-2-Clause)
 
+
+# Measured test(progress:) results of rows whose extract is not "ok" (record() defaults those to "ok"). The engine
+# cannot decrypt RAR: each encrypted entry is an unsupportedEncryption failure, not damage.
+_RAR_ENC = "unsupportedEncryption"
+THIRD_PARTY_TEST = {
+    "rar/rar4-encrypted-mixed.rar": {"test": "damaged", "test_failures": {"b.txt": _RAR_ENC, "d.txt": _RAR_ENC}},
+    "rar/rar4-solid-encrypted.rar": {"test": _RAR_ENC},
+    "rar/rar4-encrypted-headers.rar": {"test": _RAR_ENC},
+    "rar/rar5-encrypted-mixed.rar": {"test": "damaged", "test_failures": {"b.txt": _RAR_ENC, "d.txt": _RAR_ENC}},
+    "rar/rar5-solid-encrypted.rar": {"test": "damaged",
+                                     "test_failures": {p: _RAR_ENC for p in ("a.txt", "b.txt", "c.txt", "d.txt")}},
+    "rar/rar5-encrypted-headers.rar": {"test": _RAR_ENC},
+}
 
 THIRD_PARTY = [
     # (libarchive .uu name, fixture path, format, open, encrypted, extract, entries, notes)
@@ -1410,7 +1452,7 @@ def build_third_party(src: Path | None):
             record("third-party/" + rel, fmt, entries, open_=open_, extract=extract, encrypted=True,
                    tags=["third-party", "encrypted", "libarchive-gap"]
                    + (["mixed-encryption"] if "mixed" in rel else []), notes=notes,
-                   source=f"{THIRD_PARTY_SOURCE} ({uu})", complete=open_ == "ok", **extra)
+                   source=f"{THIRD_PARTY_SOURCE} ({uu})", complete=open_ == "ok", **extra, **THIRD_PARTY_TEST.get(rel, {}))
             continue
         entries = bsdtar_entries(dest, rel) if open_ == "ok" else []
         if entries is None:
@@ -1422,7 +1464,7 @@ def build_third_party(src: Path | None):
         record("third-party/" + rel, fmt, entries, open_=open_, extract=extract, encrypted=encrypted,
                tags=["third-party"] + (["encrypted", "libarchive-gap"] if encrypted else [])
                + (["cp932"] if rel in BSDTAR_OPTIONS else []), notes=notes,
-               source=f"{THIRD_PARTY_SOURCE} ({uu})", complete=open_ == "ok")
+               source=f"{THIRD_PARTY_SOURCE} ({uu})", complete=open_ == "ok", **THIRD_PARTY_TEST.get(rel, {}))
 
 
 # MARK: - Damage that only a checksum catches
@@ -1436,6 +1478,7 @@ def build_damaged():
     recorded = {f["file"]: f for f in FIXTURES}
 
     def damage(src, rel, at, fmt, *, open_="ok", detect="same", corrupt_entry=None, notes):
+        # A damaged entry is one failure row; a stream that fails at open throws corrupted from the test too.
         data = bytearray((OUT / src).read_bytes())
         data[at(bytes(data))] ^= 0xFF
         out(rel).write_bytes(bytes(data))
@@ -1447,8 +1490,10 @@ def build_damaged():
             if e["path"] == corrupt_entry:
                 e.pop("sha256", None)
                 e["corruptData"] = True
+        test = ({"test": "damaged", "test_failures": {corrupt_entry: "corrupted"}} if open_ == "ok"
+                else {"test": open_})
         record(rel, fmt, entries, open_=open_, extract="corrupted", detect=detect,
-               tags=["corrupt"], notes=notes, source=f"derived from {src}")
+               tags=["corrupt"], notes=notes, source=f"derived from {src}", **test)
 
     damage("7z/copy.7z", "corrupt/bad-crc.7z", lambda d: d.index(b"The quick brown fox"), "sevenZip",
            corrupt_entry="docs/notes.txt",
@@ -2260,14 +2305,14 @@ def build_nested(stage_root, previous):
     ], mtime=MTIME, tags=["nested"],
         notes="src.tgz is a tar.gz of src/main.swift and src/data.txt: the inner one is a compressed tar.")
 
-    # Raw gzip of a zip, no FNAME: the entry is the file name minus .gz, so the file is named inner.zip.gz
-    # and opens as the one entry inner.zip, which counts as an archive name (a name "zip.gz" would open as "zip").
+    # Raw gzip of a zip, no FNAME (as a mail gateway writes a.zip.gz). libarchive bids its zip reader on the
+    # gunzipped bytes, so KernirCore opens it as a zip (streamed through the gzip filter) and lists inner.zip's
+    # entries directly, not one entry "inner.zip".
     out("nested/inner.zip.gz").write_bytes(gzip_compress(inner_zip))
-    record("nested/inner.zip.gz", "gzip",
-           [{"path": "inner.zip", "dir": False, "size": None, "sha256": hashlib.sha256(inner_zip).hexdigest()}],
-           tags=["nested", "single-stream"],
-           notes="gzip of inner.zip without FNAME (as a mail gateway writes a.zip.gz): one entry inner.zip, "
-                 "the same zip as in zip-in-zip.zip.")
+    record("nested/inner.zip.gz", "zip", inner.manifest_entries(), tags=["nested"],
+           notes="gzip of inner.zip without FNAME (as a mail gateway writes a.zip.gz), the same zip as in "
+                 "zip-in-zip.zip. KernirCore reads a zip through the gzip filter as a streamed zip: format and "
+                 "detect are zip and the entries are inner.zip's, not one entry inner.zip.")
 
     # AES-256 inner zip. 7-Zip salts it at random, so a rerun reuses the committed bytes (the entry's sha256
     # would change on every run otherwise), but only while they still hold the current `inner` tree.

@@ -481,8 +481,9 @@ import KernirCore
         let state = try await open()
         let model = try #require(state.model)
 
-        state.delete(["README.md"])
+        #expect(state.delete(["README.md"]), "the swipe's Delete closes as done")
         #expect(model.item(at: "README.md") == nil)
+        #expect(!state.delete([]), "nothing to remove")
 
         state.document.undoManager.undo()
         #expect(model.item(at: "README.md") != nil)
@@ -710,6 +711,232 @@ import KernirCore
         #expect(state.alert == nil)
         #expect(state.progress == nil)
         await state.document.closeOnMain()
+    }
+
+    /// The window going (`SceneDelegate.sceneDidDisconnect`) closes its document without its content going
+    /// (`removeContent`): an extraction under its progress sheet stops, as with the sheet's Cancel.
+    @Test(.timeLimit(.minutes(1))) func windowGoingCancelsTheExtraction() async throws {
+        let scene = try #require(UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first)
+        let state = try await open(reader: FakeReader(entries: SampleArchive().entries, extractDelay: .seconds(30)))
+        let controller = ArchiveDocumentViewController(document: nil)
+        controller.screenState = state
+        let delegate = SceneDelegate()
+        delegate.documentVC = controller
+        let folder = try destinationFolder()
+        let extraction = Task { await state.extract(nil, to: folder) }
+        for _ in 0..<100 where state.progress == nil {
+            await Task.yield()
+        }
+        #expect(state.progress?.title == "Extracting “\(state.name)”…")
+        let started = ContinuousClock.now
+        delegate.sceneDidDisconnect(scene)
+        await extraction.value
+        #expect(ContinuousClock.now - started < .seconds(10))
+        #expect(!FileManager.default.fileExists(atPath: folder.appendingPathComponent("README.md").path))
+        #expect(state.alert == nil)
+        #expect(state.progress == nil)
+        await state.document.closeOnMain()
+    }
+
+    /// An operation whose progress sheet hasn't come up yet (`showingAfter`) is cancelled too when the window
+    /// goes: a nested open would otherwise open a child on a dead window, a drop add to a closed document.
+    @Test(.timeLimit(.minutes(1))) func windowGoingCancelsAnOperationBeforeItsSheet() async throws {
+        let scene = try #require(UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first)
+        let state = try await open()
+        let controller = ArchiveDocumentViewController(document: nil)
+        controller.screenState = state
+        let delegate = SceneDelegate()
+        delegate.documentVC = controller
+        let operation = Task { @MainActor in
+            try await state.perform("Waiting", showingAfter: .seconds(30)) { _ in
+                try await Task.sleep(for: .seconds(30))
+            }
+        }
+        for _ in 0..<100 where state.runningOperations == 0 {
+            await Task.yield()
+        }
+        #expect(state.runningOperations == 1)
+        #expect(state.progress == nil)
+        let started = ContinuousClock.now
+        delegate.sceneDidDisconnect(scene)
+        await #expect(throws: CancellationError.self) { try await operation.value }
+        #expect(ContinuousClock.now - started < .seconds(10))
+        #expect(state.runningOperations == 0)
+        #expect(state.progress == nil)
+        await state.document.closeOnMain()
+    }
+
+    /// An operation that ignores the cancel and ends with a result after the window went still ends its
+    /// `perform` with `CancellationError`: a nested open or a drop add never acts on the closed window.
+    @Test(.timeLimit(.minutes(1))) func windowGoingCancelsAnOperationThatIgnoresTheCancel() async throws {
+        let scene = try #require(UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first)
+        let state = try await open()
+        let controller = ArchiveDocumentViewController(document: nil)
+        controller.screenState = state
+        let delegate = SceneDelegate()
+        delegate.documentVC = controller
+        let (release, releaser) = AsyncStream<Void>.makeStream()
+        let finished = OperationFlag()
+        let operation = Task { @MainActor in
+            try await state.perform("Waiting", showingAfter: .seconds(30)) { _ in
+                // An unstructured task: the operation's cancel never reaches this wait.
+                await Task { for await _ in release { break } }.value
+                finished.isSet = true
+                return 1
+            }
+        }
+        for _ in 0..<100 where state.runningOperations == 0 {
+            await Task.yield()
+        }
+        #expect(state.runningOperations == 1)
+        delegate.sceneDidDisconnect(scene)
+        #expect(!finished.isSet)
+        releaser.yield()
+        releaser.finish()
+        await #expect(throws: CancellationError.self) { _ = try await operation.value }
+        #expect(finished.isSet)
+        #expect(state.runningOperations == 0)
+        #expect(state.progress == nil)
+        await state.document.closeOnMain()
+    }
+
+    /// An operation already over when the window goes, its sheet still up for `minimumSheetTime`, ends its
+    /// `perform` with `CancellationError` too; its result goes to `onDropped` (a nested open's copy is removed).
+    @Test(.timeLimit(.minutes(1))) func windowGoingCancelsAnOperationAlreadyOver() async throws {
+        let scene = try #require(UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first)
+        let state = try await open()
+        let controller = ArchiveDocumentViewController(document: nil)
+        controller.screenState = state
+        let delegate = SceneDelegate()
+        delegate.documentVC = controller
+        let finished = OperationFlag()
+        let operation = Task { @MainActor in
+            try await state.perform("Waiting", onDropped: { finished.dropped.append($0) }) { _ in
+                finished.isSet = true
+                return 1
+            }
+        }
+        for _ in 0..<100 where !finished.isSet {
+            await Task.yield()
+        }
+        #expect(finished.isSet)
+        // Still in `minimumSheetTime`: the result is in, the sheet not gone yet.
+        #expect(state.progress?.title == "Waiting")
+        delegate.sceneDidDisconnect(scene)
+        await #expect(throws: CancellationError.self) { _ = try await operation.value }
+        #expect(finished.dropped == [1])
+        #expect(state.runningOperations == 0)
+        #expect(state.progress == nil)
+        await state.document.closeOnMain()
+    }
+
+    /// An operation that ignores the cancel and then fails after the window went ends its `perform` with
+    /// `CancellationError`, not its own error: its caller (Copy, Extract, a share) alerts on no dead window.
+    /// No result, so nothing goes to `onDropped`.
+    @Test(.timeLimit(.minutes(1))) func windowGoingTurnsAFailureIntoACancellation() async throws {
+        let state = try await open()
+        let (release, releaser) = AsyncStream<Void>.makeStream()
+        let finished = OperationFlag()
+        let operation = Task { @MainActor in
+            try await state.perform("Waiting", showingAfter: .seconds(30),
+                                    onDropped: { finished.dropped.append($0) }) { _ -> Int in
+                // An unstructured task: the operation's cancel never reaches this wait.
+                await Task { for await _ in release { break } }.value
+                finished.isSet = true
+                throw CocoaError(.fileWriteOutOfSpace)
+            }
+        }
+        for _ in 0..<100 where state.runningOperations == 0 {
+            await Task.yield()
+        }
+        #expect(state.runningOperations == 1)
+        state.cancelRunningOperation()
+        releaser.yield()
+        releaser.finish()
+        var thrown: (any Error)?
+        do { _ = try await operation.value } catch { thrown = error }
+        #expect(finished.isSet)
+        #expect(thrown is CancellationError)
+        // As every caller does: a cancellation is reported silently.
+        if let thrown { state.report(thrown, title: "Couldn't wait") }
+        #expect(state.alert == nil)
+        #expect(finished.dropped.isEmpty)
+        #expect(state.runningOperations == 0)
+        #expect(state.progress == nil)
+        await state.document.closeOnMain()
+    }
+
+    /// The sheet's own Cancel tapped once the operation is over keeps its result: only the window going drops it.
+    @Test(.timeLimit(.minutes(1))) func sheetCancelAfterTheOperationKeepsItsResult() async throws {
+        let state = try await open()
+        let finished = OperationFlag()
+        let operation = Task { @MainActor in
+            try await state.perform("Waiting") { _ in
+                finished.isSet = true
+                return 1
+            }
+        }
+        for _ in 0..<100 where !finished.isSet {
+            await Task.yield()
+        }
+        let cancel = try #require(state.progress?.cancel)
+        cancel()
+        #expect(try await operation.value == 1)
+        #expect(state.progress == nil)
+        await state.document.closeOnMain()
+    }
+
+    /// Save a Copy cut short by the window going (`cancelWorkForDisconnect`) leaves no copy and no scratch
+    /// folder, and the document as it was.
+    @Test(.timeLimit(.minutes(1))) func windowGoingCancelsSaveACopyCleanly() async throws {
+        let url = try Fixture.copy("zip/deflate.zip")
+        let original = try Data(contentsOf: url)
+        let fake = FakeEngine(writeDelay: .seconds(30))
+        ArchiveDocument.engine = fake.engine
+        defer { ArchiveDocument.engine = .live }
+        let document = ArchiveDocument(fileURL: url)
+        #expect(await document.openOnMain())
+        let state = ScreenState(document: document)
+        let controller = ArchiveDocumentViewController(document: nil)
+        controller.screenState = state
+        var settings = ArchiveSaveSettings(format: .zip, options: ArchiveWriteOptions())
+        settings.formatDidChange()
+        let saving = Task { @MainActor in try await state.saveAsCopy(settings) }
+        for _ in 0..<500 where fake.writeCalls.isEmpty {
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        let copy = try #require(fake.writeCalls.first?.url)
+        let started = ContinuousClock.now
+        controller.cancelWorkForDisconnect()
+        await #expect(throws: CancellationError.self) { _ = try await saving.value }
+        #expect(ContinuousClock.now - started < .seconds(10))
+        #expect(!FileManager.default.fileExists(atPath: copy.path))
+        let scratch = (try? FileManager.default.contentsOfDirectory(atPath: document.scratch.root.path)) ?? []
+        #expect(scratch.isEmpty)
+        #expect(!state.hasChanges)
+        #expect(try Data(contentsOf: url) == original)
+        #expect(state.progress == nil)
+        await document.closeOnMain()
+    }
+
+    /// The window going to the background (`SceneDelegate.sceneDidEnterBackground`) counts on its screen's
+    /// state (`backgroundings`), which the Info sheet watches to stop its checksum; another window's doesn't.
+    @Test func windowGoingToTheBackgroundCountsOnItsScreen() async throws {
+        let scene = try #require(UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first)
+        let state = try await open()
+        let other = try await open()
+        let controller = ArchiveDocumentViewController(document: nil)
+        controller.screenState = state
+        let delegate = SceneDelegate()
+        delegate.documentVC = controller
+        #expect(state.backgroundings == 0)
+        delegate.sceneDidEnterBackground(scene)
+        #expect(state.backgroundings == 1)
+        delegate.sceneDidEnterBackground(scene)
+        #expect(state.backgroundings == 2)
+        #expect(other.backgroundings == 0)
+        await state.document.closeOnMain()
+        await other.document.closeOnMain()
     }
 
     // MARK: - Extract never replaces without asking (X1)
@@ -1993,16 +2220,120 @@ import KernirCore
         await state.document.closeOnMain()
     }
 
-    /// A file waiting to be added previews from its staged copy.
-    @Test func previewPendingFileUsesStagedCopy() async throws {
+    /// A file waiting to be added previews from a clone of its staged copy (`previewPurpose`, `.handOver`),
+    /// in the preview and on a swipe (`previewQueue`) alike: Quick Look's Share hands its file to other apps,
+    /// which may move or change it, and the save still needs the staged copy as it was.
+    @Test func previewPendingFileUsesACloneOfItsStagedCopy() async throws {
         let state = try await open()
+        let source = try sourceFile("new.txt", contents: "fresh")
+        let other = try sourceFile("other.txt", contents: "other")
+        state.add([source, other], to: "")
+        let root = state.document.staging.root.resolvingSymlinksInPath().path + "/"
+        let enumerator = try #require(FileManager.default.enumerator(at: state.document.staging.root,
+                                                                     includingPropertiesForKeys: nil))
+        let stagedFiles: [URL] = enumerator.compactMap { $0 as? URL }
+        let staged = try #require(stagedFiles.first { $0.lastPathComponent == "new.txt" })
+
+        await state.preview("new.txt")
+
+        let url = try #require(state.previewURL, "alert: \(String(describing: state.alert))")
+        #expect(url.lastPathComponent == "new.txt")
+        #expect(try String(contentsOf: url, encoding: .utf8) == "fresh")
+        #expect(url.standardizedFileURL != source.standardizedFileURL)
+        #expect(!url.resolvingSymlinksInPath().path.hasPrefix(root), "the staged copy itself: \(url.path)")
+        // What another app does with the preview's file leaves the staged copy as it was.
+        try Data("changed".utf8).write(to: url)
+        #expect(try String(contentsOf: staged, encoding: .utf8) == "fresh")
+        #expect(try String(contentsOf: source, encoding: .utf8) == "fresh")
+
+        let listing = try #require(state.model).children(of: "", matching: "")
+        let queue = try #require(state.previewQueue(listing: listing))
+        let index = try #require(queue.files.firstIndex { $0.path == "other.txt" })
+        #expect(queue.item(at: index) == nil)
+        await queue.settle()
+        let swiped = try #require(queue.url(at: index), "alert: \(String(describing: queue.failureAlert(at: index)))")
+        #expect(try String(contentsOf: swiped, encoding: .utf8) == "other")
+        #expect(swiped.standardizedFileURL != other.standardizedFileURL)
+        #expect(!swiped.resolvingSymlinksInPath().path.hasPrefix(root), "the staged copy itself: \(swiped.path)")
+        await state.document.closeOnMain()
+    }
+
+    /// A preview edit (Markup, trim) gives its page a swept clone of the edit, as a preview of a pending
+    /// addition: never the pending file the save puts in, which Quick Look's Share would hand to other apps.
+    @Test(.timeLimit(.minutes(1))) func previewEditGivesItsPageACloneOfThePendingFile() async throws {
+        let state = try await open()
+        let model = try #require(state.model)
+        let edited = try sourceFile("Markup-README.md", contents: "marked up")
+        #expect(state.allowsEditing)
+
+        let file = try #require(await state.savePreviewEdit("README.md", edited: edited)(), "the edit didn't go in")
+
+        #expect(model.item(at: "README.md")?.isPendingAddition == true)
+        // `.preview` gives a pending addition as its own file: the snapshot the save puts in.
+        let pending = try await model.localFileURL(for: "README.md", purpose: .preview)
+        #expect(file.lastPathComponent == "README.md")
+        #expect(try String(contentsOf: file, encoding: .utf8) == "marked up")
+        #expect(file.standardizedFileURL != pending.standardizedFileURL, "the pending file itself: \(file.path)")
+        // What another app does with the page's file leaves the pending file as it was.
+        try Data("changed".utf8).write(to: file)
+        #expect(try String(contentsOf: pending, encoding: .utf8) == "marked up")
+
+        // A second edit, of the item now a pending addition, gets a clone of its own too.
+        let again = try sourceFile("Markup-README.md", contents: "marked up again")
+        let second = try #require(await state.savePreviewEdit("README.md", edited: again)(),
+                                  "the second edit didn't go in")
+        let pendingAgain = try await model.localFileURL(for: "README.md", purpose: .preview)
+        #expect(try String(contentsOf: second, encoding: .utf8) == "marked up again")
+        #expect(try String(contentsOf: pendingAgain, encoding: .utf8) == "marked up again")
+        #expect(second.standardizedFileURL != pendingAgain.standardizedFileURL,
+                "the pending file itself: \(second.path)")
+        #expect(second.standardizedFileURL != file.standardizedFileURL)
+        await state.document.closeOnMain()
+    }
+
+    /// A preview edit whose clone can't be made (here its `Kernir-<UUID>` folder can't be made) went in all the
+    /// same: its page gets the pending file itself, the edit's snapshot, never nil, which would mean the edit
+    /// didn't go in.
+    @Test(.timeLimit(.minutes(1))) func previewEditWhoseCloneFailsGivesItsPageThePendingFile() async throws {
+        let state = try await open()
+        let model = try #require(state.model)
+        // A file where the clone's folder would go: `makeTemporaryDirectory()` fails.
+        model.temporaryDirectoryParent = try sourceFile("not-a-folder", contents: "a file")
+        let edited = try sourceFile("Markup-README.md", contents: "marked up")
+
+        let file = try #require(await state.savePreviewEdit("README.md", edited: edited)(), "the edit didn't go in")
+
+        #expect(model.item(at: "README.md")?.isPendingAddition == true)
+        let pending = try await model.localFileURL(for: "README.md", purpose: .preview)
+        #expect(file.resolvingSymlinksInPath().path == pending.resolvingSymlinksInPath().path)
+        #expect(try String(contentsOf: file, encoding: .utf8) == "marked up")
+        #expect(model.temporaryDirectories.isEmpty)
+        await state.document.closeOnMain()
+    }
+
+    /// The document's close removes the model's `Kernir-<UUID>` folders (`ArchiveModel.removeTemporaryFiles()`),
+    /// as the Mac's does: each preview, swipe or Markup page of a pending addition gets a clone of its own
+    /// there (`previewPurpose`), which would otherwise stay until the system purges the temporary folder.
+    @Test(.timeLimit(.minutes(1))) func closeRemovesThePreviewClonesOfPendingAdditions() async throws {
+        let state = try await open()
+        let model = try #require(state.model)
+        let parent = FileManager.default.temporaryDirectory
+            .appendingPathComponent("PreviewClones-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: parent, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: parent) }
+        model.temporaryDirectoryParent = parent
         state.add([try sourceFile("new.txt", contents: "fresh")], to: "")
 
         await state.preview("new.txt")
 
-        let url = try #require(state.previewURL)
-        #expect(try String(contentsOf: url, encoding: .utf8) == "fresh")
+        let url = try #require(state.previewURL, "alert: \(String(describing: state.alert))")
+        #expect(url.resolvingSymlinksInPath().path.hasPrefix(parent.resolvingSymlinksInPath().path + "/"))
+        #expect(!model.temporaryDirectories.isEmpty)
+
         await state.document.closeOnMain()
+
+        #expect(model.temporaryDirectories.isEmpty)
+        #expect(try FileManager.default.contentsOfDirectory(atPath: parent.path).isEmpty)
     }
 
     /// An encrypted-data 7z asks for its password like ZIP; once unlocked its entries
@@ -2233,7 +2564,7 @@ import KernirCore
     // MARK: - Presenting after the progress sheet
 
     /// Polls until `condition` holds, for up to about five seconds.
-    private func waitUntil(_ condition: () -> Bool) async throws {
+    func waitUntil(_ condition: () -> Bool) async throws {
         for _ in 0..<500 where !condition() {
             try await Task.sleep(for: .milliseconds(10))
         }
@@ -2787,6 +3118,11 @@ import KernirCore
         }
         #expect(await document.openOnMain())
         let state = ScreenState(document: document)
+        // Save writes in place without asking to test the original first.
+        let (testDefaults, testSuite) = makeTestDefaults("KernirIOSTests.TestBeforeReplace")
+        defer { removeTestDefaults(testDefaults, suite: testSuite) }
+        TestBeforeReplaceSettings(defaults: testDefaults).policy = .neverTest
+        state.testBeforeReplaceDefaults = testDefaults
         let model = try #require(state.model)
         model.nameEncodingStore = scratch.store
         let url = document.fileURL
@@ -3559,4 +3895,10 @@ private struct HeldReader: ArchiveReading {
         await hold.gate.pass()
         return try await base.extractToTemporaryFile(path)
     }
+}
+
+/// Set by a test's operation under `perform` once its work is over; `dropped`: the results `perform` dropped.
+@MainActor private final class OperationFlag {
+    var isSet = false
+    var dropped: [Int] = []
 }

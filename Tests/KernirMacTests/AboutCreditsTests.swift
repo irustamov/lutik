@@ -74,3 +74,12 @@ import AppKit
     #expect(!build.isEmpty && build.allSatisfy(\.isASCII) && build.allSatisfy(\.isNumber))
     #expect(version.commit != nil)
 }
+
+/// The App Store app (this host) has no Sparkle, so its credits leave out Sparkle's notice; the
+/// other notices stay.
+@MainActor
+@Test func appStoreCreditsLeaveOutSparkle() {
+    let credits = AboutCredits.make().string
+    #expect(!credits.contains("Sparkle"))
+    #expect(credits.contains("xz liblzma") && credits.contains("System libraries"))
+}

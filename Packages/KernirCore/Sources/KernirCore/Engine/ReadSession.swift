@@ -86,9 +86,11 @@ final class ReadSession {
     /// Options: Finder `__MACOSX/._*` entries and Apple bsdtar's `._*` companions must be listed raw, never
     /// folded into their owners (the Apple build turns mac-ext on by default for zip and tar).
     /// (Kernir patch 0006 makes tar read a compressed stream to its end at its end-of-archive blocks, so
-    /// the filter's trailer check fails the walk; a plain tar stops there. tar:read_concatenated_archives
+    /// the filter's trailer check fails the walk; a plain tar stops there. Patch 0028 does the same for cpio,
+    /// lha, iso9660 and streaming zip at their end of archive. tar:read_concatenated_archives
     /// is not used: it would refuse tars with junk after those blocks, which bsdtar and GNU tar accept.)
     static func configure(_ a: OpaquePointer) throws(ArchiveError) {
+        _ = LZMAMemoryLimit.installed // the process-wide decoder memory limit, before the first read
         let steps: [(String, (OpaquePointer) -> Int32)] = filterSteps + [
             ("cpio", archive_read_support_format_cpio),
             ("empty", archive_read_support_format_empty),
@@ -134,10 +136,19 @@ final class ReadSession {
     /// Valid until the next `nextHeader` call.
     private(set) var rarNameDeclared = false
 
+    /// The raw libarchive status of the last `nextHeader` or `readBlock` call that threw (ARCHIVE_FAILED,
+    /// ARCHIVE_FATAL, or ARCHIVE_WARN for a zip AES authentication-code mismatch); nil after a call that did not.
+    private(set) var lastFailureStatus: Int32?
+
+    /// True when the last failed call left the handle unusable (ARCHIVE_FATAL): no later header can be read.
+    /// After ARCHIVE_FAILED or a warning the next `nextHeader` may still succeed.
+    var lastFailureWasFatal: Bool { lastFailureStatus == ARCHIVE_FATAL }
+
     /// Nil at end of archive. The entry pointer is valid until the next call.
     func nextHeader() throws(ArchiveError) -> OpaquePointer? {
         var entry: OpaquePointer?
         failedEntry = nil
+        lastFailureStatus = nil
         let r = withUTF8CType { archive_read_next_header(a, &entry) }
         rarNameDeclared = (r == ARCHIVE_OK || r == ARCHIVE_WARN) && kernir_read_rar_entry_name_declared(a) == 1
         switch r {
@@ -145,6 +156,7 @@ final class ReadSession {
         case ARCHIVE_EOF: return nil
         default:
             failedEntry = entry
+            lastFailureStatus = r
             throw Self.mapError(a, code: r)
         }
     }
@@ -170,18 +182,22 @@ final class ReadSession {
         var buf: UnsafeRawPointer?
         var size = 0
         var offset: Int64 = 0
+        lastFailureStatus = nil
         let r = withUTF8CType { archive_read_data_block(a, &buf, &size, &offset) }
         switch r {
         case ARCHIVE_WARN:
             if let message = archive_error_string(a).map({ String(cString: $0) }),
                message.contains("Authentication code") {
+                lastFailureStatus = r
                 throw .corrupted(message)
             }
             return (UnsafeRawBufferPointer(start: buf, count: size), offset)
         case ARCHIVE_OK:
             return (UnsafeRawBufferPointer(start: buf, count: size), offset)
         case ARCHIVE_EOF: return nil
-        default: throw Self.mapError(a, code: r)
+        default:
+            lastFailureStatus = r
+            throw Self.mapError(a, code: r)
         }
     }
 

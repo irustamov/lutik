@@ -11,7 +11,8 @@ typealias ExtractHereRun = @MainActor @Sendable (ExtractHerePlan, ArchiveModel, 
 /// the app's tmp/ or Documents/Inbox (`ExtractHereLocation`): Extract To… stays.
 extension ScreenState {
     /// Extract Here can run on `extractTargets()`: an open archive, not saving or reading again, no
-    /// picker, alert, question (Extract's conflict, Add's Replace, Save's Mac metadata) or progress up,
+    /// picker, alert, question (Extract's conflict, Add's Replace, Save's Mac metadata or test before
+    /// replacing) or progress up,
     /// nothing running, something
     /// to extract, and the archive not in an excluded folder (`extractHereExcludedFolders`). The URL
     /// is read now: UIDocument updates it on a move, and `fileURLChanges` tells views reading this.
@@ -31,7 +32,7 @@ extension ScreenState {
     /// `canExtractHere` without the request: also checked after a pick, before extracting.
     private func isReadyForExtractHere(_ paths: [String]?) -> Bool {
         guard let model, !isBusy, pendingExtraction == nil, extractionQuestion == nil, pendingReplacement == nil,
-              !macMetadataQuestion, presentedAlert == nil, progress == nil, runningOperations == 0,
+              !macMetadataQuestion, !testBeforeReplaceQuestion, presentedAlert == nil, progress == nil, runningOperations == 0,
               extractHereLocation.allowsExtractHere(at: archiveURL, excluding: extractHereExcludedFolders)
         else { return false }
         return ExtractHerePlan.make(paths, in: model, archiveURL: archiveURL) != nil

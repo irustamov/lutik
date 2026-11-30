@@ -97,6 +97,18 @@
         }
       }
     },
+    "Lutik Archive Items" : {
+      "comment" : "Description of an exported type (UTTypeDescription): the data Lutik puts on the pasteboard when items are copied or cut in an archive window. No file has this type. Lutik is the app name: do not translate it. Translate the rest.",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Lutik Archive Items"
+          }
+        }
+      }
+    },
     "Mozilla Extension" : {
       "comment" : "Description of an imported file type (UTTypeDescription). The Files app shows it as the file's kind. Format and product names in it (such as ZIP, RAR or Android) are proper names.",
       "extractionState" : "manual",

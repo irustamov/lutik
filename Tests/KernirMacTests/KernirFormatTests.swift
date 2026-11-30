@@ -97,18 +97,45 @@ import KernirCore
     let deep = "This archive nests folders too deeply."
     let names = "This archive's file names are too long or too complex to open."
     let many = "This archive has too many files to open."
+    let large = "The item is too large to preview."
     let all: [ArchiveNestingError.Limit] = [.depth, .folderBytes, .ancestorWork, .pathLength, .totalPathBytes,
-                                            .combiningMarks, .entryCount]
+                                            .combiningMarks, .entryCount, .extractedBytes]
     for limit in all {
         // Exhaustive, so a new limit needs its text chosen here.
         let expected = switch limit {
         case .depth, .folderBytes, .ancestorWork: deep
         case .pathLength, .totalPathBytes, .combiningMarks: names
         case .entryCount: many
+        case .extractedBytes: large
         }
         let error: Error = ArchiveNestingError(limit: limit)
         #expect(error.localizedDescription == expected, "\(limit)")
         #expect((error as NSError).localizedFailureReason == expected, "\(limit)")
+    }
+}
+
+/// A preview the volume has too little space for (`ArchiveSpaceError`): its own title, and the shortfall in the
+/// recovery suggestion; with no shortfall (or one that would read "Zero KB") the wording without a size.
+@Test func spaceErrorText() {
+    let title = "There isn't enough free space to preview this item."
+    func size(_ bytes: Int64) -> String { ByteCountFormatter.string(fromByteCount: bytes, countStyle: .file) }
+    let withSize: [(needed: Int64, available: Int64, shortfall: Int64)] = [
+        (268_436_456, 268_436_455, 1), (3_000_000_000, 1_500_000_000, 1_500_000_000),
+        (.max, .min, .max), (.max, -1, .max),
+    ]
+    for (needed, available, shortfall) in withSize {
+        let error: Error = ArchiveSpaceError(needed: needed, available: available)
+        let suggestion = (error as NSError).localizedRecoverySuggestion
+        #expect(error.localizedDescription == title)
+        #expect((error as NSError).localizedFailureReason == title)
+        #expect(suggestion == "Free up \(size(shortfall)) and try again.", "\(needed) \(available)")
+        #expect(suggestion?.contains("Zero") == false, "\(needed) \(available)")
+    }
+    for (needed, available): (Int64, Int64) in [(1000, 1000), (1000, 5000), (.min, .max), (0, 0)] {
+        let error: Error = ArchiveSpaceError(needed: needed, available: available)
+        #expect(error.localizedDescription == title)
+        #expect((error as NSError).localizedRecoverySuggestion == "Free up some space and try again.",
+                "\(needed) \(available)")
     }
 }
 

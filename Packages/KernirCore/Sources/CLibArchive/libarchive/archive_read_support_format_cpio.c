@@ -450,6 +450,10 @@ archive_read_format_cpio_read_header(struct archive_read *a,
 	/* Compare name to "TRAILER!!!" to test for end-of-archive. */
 	if (is_trailer) {
 		/* TODO: Store file location of start of block. */
+		/* Kernir patch 0028: read a filtered stream to its end so
+		 * the filter checks its trailer; a plain cpio stops here. */
+		if (__archive_read_kernir_drain_filters(a) != ARCHIVE_OK)
+			return (ARCHIVE_FATAL);
 		archive_clear_error(&a->archive);
 		return (ARCHIVE_EOF);
 	}

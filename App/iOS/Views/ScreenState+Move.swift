@@ -184,8 +184,9 @@ extension ScreenState {
 
     /// A fresh marker type for a row at `path` dragged out now. Only the last `Self.draggedRowsKept` rows
     /// dragged are remembered (more than any one drag carries: an older row's drop would be refused); a drop
-    /// on this document forgets its own, moved or not (`performMoveDrop`). A drag abandoned or dropped
-    /// elsewhere stays until the cap drops it: SwiftUI's `onDrag` reports no end.
+    /// on this document forgets its own, moved or not (`performMoveDrop`), and the UIKit list forgets a
+    /// drag's rows when it ends (`dragSessionDidEnd` in ArchiveListController+DragDrop.swift). The cap is
+    /// the fallback for a drag whose end is never reported.
     func registerDraggedRow(_ path: String) -> String {
         let type = dragItemMarkerPrefix + UUID().uuidString
         draggedRows[type] = path
@@ -199,7 +200,8 @@ extension ScreenState {
 
     nonisolated static let draggedRowsKept = 256
 
-    private func forgetDraggedRows(_ providers: [NSItemProvider]) {
+    /// Forgets the rows `providers` carry: dropped on this document, or the UIKit list's drag ended.
+    func forgetDraggedRows(_ providers: [NSItemProvider]) {
         let types = Set(providers.flatMap(\.registeredTypeIdentifiers).filter { $0.hasPrefix(dragItemMarkerPrefix) })
         for type in types { draggedRows[type] = nil }
         draggedRowOrder.removeAll { types.contains($0) }
@@ -228,8 +230,8 @@ extension ScreenState {
         return paths.isEmpty ? nil : paths
     }
 
-    /// The drop of this document's rows on `folder` (`FolderDropDelegate`): true when it moves them.
-    /// Its rows are forgotten either way: the drag has ended (the one end SwiftUI reports).
+    /// The drop of this document's rows on `folder` (`ArchiveListController`'s `performDrop`): true when it moves them.
+    /// Its rows are forgotten either way: the drag has ended (`dragSessionDidEnd` forgets them too).
     func performMoveDrop(_ providers: [NSItemProvider], into folder: String) -> Bool {
         guard let paths = draggedPaths(providers) else { return false }
         forgetDraggedRows(providers)

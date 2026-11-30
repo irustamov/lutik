@@ -2,7 +2,7 @@
  *   --without-openssl --without-xml2 --with-expat --without-lz4 --without-zstd --without-lzo2
  *   --without-nettle --without-mbedtls --without-libb2 --disable-acl --disable-xattr
  *   --disable-bsdtar --disable-bsdcpio --disable-bsdcat --disable-bsdunzip
- *   CPPFLAGS=-I<xz-5.8.1>/src/liblzma/api
+ *   (liblzma headers now come from the vendored CLZMA target, xz 5.8.4: no CPPFLAGS needed)
  * Hand edits: HAVE_LOCALCHARSET_H / HAVE_LOCALE_CHARSET disabled (configure found
  * Homebrew's libiconv header; not in the iOS SDK and unused on Apple platforms).
  * HAVE_ZSTD_H / HAVE_LIBZSTD enabled: zstd's decoder is vendored in zstd/ (decompression only,

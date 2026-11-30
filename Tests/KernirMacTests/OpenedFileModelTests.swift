@@ -1,5 +1,6 @@
 import Testing
 import Foundation
+import os
 @testable import Kernir
 import KernirCore
 
@@ -72,7 +73,7 @@ struct OpenedFileModelTests {
         #expect(url.lastPathComponent == "notes.txt")
         #expect(String(decoding: try Data(contentsOf: url), as: UTF8.self) == "docs/notes.txt")
         // Not the reader's cache, which a save drops.
-        #expect(url != (try await model.localFileURL(for: "docs/notes.txt")))
+        #expect(url != (try await model.localFileURL(for: "docs/notes.txt", purpose: .preview)))
         model.didSave(reader: FakeReader(entries: Self.entries))
         #expect(FileManager.default.fileExists(atPath: url.path))
         // The model's own temporary files go without it: the document owns the copies.
@@ -245,6 +246,23 @@ struct OpenedFileModelTests {
         await #expect(throws: CancellationError.self) { try await task.value }
         #expect(copyFolders().isEmpty)
         #expect(opened.files.isEmpty)
+    }
+
+    /// The copy, blocking file I/O (and a test's gate, which holds it), runs on a dispatch queue, not on a
+    /// thread of Swift's cooperative pool (`*.cooperative` queues): a few held or slow copies can't starve
+    /// the pool every other task, timers and `.timeLimit` included, runs on.
+    @Test func copyRunsOffTheCooperativePool() async throws {
+        let opened = OpenedFiles(in: copiesFolder)
+        let label = OSAllocatedUnfairLock<String?>(initialState: nil)
+        opened.copyItem = { source, destination in
+            label.withLock { $0 = String(cString: __dispatch_queue_get_label(nil)) }
+            try FileManager.default.copyItem(at: source, to: destination)
+        }
+        let model = makeModel(openedFiles: opened)
+        defer { close(model) }
+        _ = try await model.copyForOpening("readme.md")
+        let queue = try #require(label.withLock { $0 })
+        #expect(!queue.hasSuffix(".cooperative"), "copy ran on \(queue)")
     }
 
     /// A copy that fails leaves no folder behind and tracks nothing.
@@ -448,7 +466,7 @@ struct OpenedFileModelTests {
         let item = try #require(model.item(at: "docs/notes.txt"))
         #expect(item.isPendingAddition)
         // A snapshot of the copy goes in, not the copy the other app still has open.
-        let added = try await model.localFileURL(for: "docs/notes.txt")
+        let added = try await model.localFileURL(for: "docs/notes.txt", purpose: .preview)
         #expect(added != url && added.lastPathComponent == "notes.txt")
         #expect(String(decoding: try Data(contentsOf: added), as: UTF8.self) == "edited")
         #expect(model.changedOpenedFiles().isEmpty)
@@ -494,7 +512,7 @@ struct OpenedFileModelTests {
         try edit(url, to: "edited")
         #expect(await model.update(from: try #require(model.changedOpenedFiles().first)))
         try Data("edited later, and longer".utf8).write(to: url)
-        let added = try await model.localFileURL(for: "readme.md")
+        let added = try await model.localFileURL(for: "readme.md", purpose: .preview)
         #expect(String(decoding: try Data(contentsOf: added), as: UTF8.self) == "edited")
         // The snapshot's folder isn't a copy's: nothing in it is offered.
         #expect(model.changedOpenedFiles().map(\.url) == [url])
@@ -518,7 +536,7 @@ struct OpenedFileModelTests {
         }
         #expect(await model.update(from: changed))
         #expect(calls.count == 2)
-        let added = try await model.localFileURL(for: "readme.md")
+        let added = try await model.localFileURL(for: "readme.md", purpose: .preview)
         #expect(String(decoding: try Data(contentsOf: added), as: UTF8.self) == "saved meanwhile")
         let seen = try #require(model.openedFiles.files.first)
         let attributes = try FileManager.default.attributesOfItem(atPath: url.path)
@@ -590,7 +608,7 @@ struct OpenedFileModelTests {
         try Data("edited".utf8).write(to: url)
         #expect(await model.update(from: OpenedFiles.File(path: path, url: url, size: nil, modified: nil)))
         #expect(try #require(model.item(at: path)).isPendingAddition)
-        let added = try await model.localFileURL(for: path)
+        let added = try await model.localFileURL(for: path, purpose: .preview)
         #expect(added.lastPathComponent.unicodeScalars.elementsEqual(name.unicodeScalars))
         #expect(added.deletingLastPathComponent().deletingLastPathComponent().path == copiesFolder.path)
         #expect(String(decoding: try Data(contentsOf: added), as: UTF8.self) == "edited")
@@ -671,6 +689,211 @@ struct OpenedFileModelTests {
         #expect(String(decoding: try Data(contentsOf: url), as: UTF8.self) == "mine")
     }
 
+    // MARK: - Added, not yet saved files
+
+    /// The user's own file `name` with `contents` in `ownFolder`, dated an hour ago.
+    private func datedOwnFile(_ name: String, _ contents: String) throws -> URL {
+        let url = ownFolder.appendingPathComponent(name)
+        try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try Self.write(contents, to: url, later: -3600)
+        return url
+    }
+
+    private func modificationDate(of url: URL) throws -> Date? {
+        try FileManager.default.attributesOfItem(atPath: url.path)[.modificationDate] as? Date
+    }
+
+    private func text(at url: URL) throws -> String {
+        String(decoding: try Data(contentsOf: url), as: UTF8.self)
+    }
+
+    /// The tracked copy at `url`, as it was last seen or put in.
+    private func tracked(_ url: URL, in model: ArchiveModel) throws -> OpenedFiles.File {
+        try #require(model.openedFiles.files.first(where: { $0.url == url }))
+    }
+
+    /// A model of a new ZIP archive whose undo manager makes a step only per group opened by hand (or per
+    /// watched Update, which opens its own), with the user's file `mine.txt` added as one step "Add".
+    private func modelWithAnAddedFile() throws -> (ArchiveModel, UndoManager, mine: URL) {
+        let mine = try datedOwnFile("mine.txt", "mine")
+        let undoManager = UndoManager()
+        undoManager.groupsByEvent = false
+        let model = ArchiveModel(newArchiveFormat: .zip, undoManager: undoManager,
+                                 openedFiles: OpenedFiles(in: copiesFolder))
+        undoManager.beginUndoGrouping()
+        model.add([mine], to: "")
+        undoManager.endUndoGrouping()
+        return (model, undoManager, mine)
+    }
+
+    /// Writes `model`'s changes as a new ZIP archive in `ownFolder` and adopts it, as ⌘S does. The written archive.
+    private func save(_ model: ArchiveModel) async throws -> any ArchiveReading {
+        let archive = ownFolder.appendingPathComponent("saved-\(UUID().uuidString).zip")
+        try await ArchiveWriter.write(source: nil, changes: model.saveChanges(as: .zip), format: .zip, to: archive)
+        let reader = try await Archive.open(at: archive)
+        model.didSave(reader: reader)
+        return reader
+    }
+
+    /// An added file opens as a copy of its own in the opened files' folder, watched like any other copy.
+    @Test func addedFileOpensAsACopyInTheCopiesFolder() async throws {
+        let (model, _, mine) = try modelWithAnAddedFile()
+        defer { close(model) }
+        let url = try await model.copyForOpening("mine.txt")
+        #expect(url != mine && url.lastPathComponent == "mine.txt")
+        let folder = url.deletingLastPathComponent()
+        #expect(folder.lastPathComponent.hasPrefix("Kernir-"))
+        #expect(folder.deletingLastPathComponent().path == copiesFolder.path)
+        #expect(try text(at: url) == "mine")
+        await model.openedFiles.watch(url, debounce: .seconds(3600)) { _ in false }
+        #expect(model.openedFiles.isWatched(url))
+    }
+
+    /// An edit of an added file's copy is one step "Update “mine.txt”" that adds a snapshot in place of the
+    /// user's file: the user's file keeps its bytes and date, and the save writes the edited bytes.
+    @Test func editOfAnAddedFilesCopyIsOneUpdateAndLeavesTheUsersFile() async throws {
+        let (model, undoManager, mine) = try modelWithAnAddedFile()
+        defer { close(model) }
+        let dated = try modificationDate(of: mine)
+        let url = try await model.copyForOpening("mine.txt")
+        try edit(url, to: "edited")
+
+        #expect(await model.applyWatchedChange(try tracked(url, in: model)))
+        #expect(undoManager.undoActionName == "Update “mine.txt”")
+        #expect(model.item(at: "mine.txt")?.isPendingAddition == true)
+        let source = try await model.localFileURL(for: "mine.txt", purpose: .preview)
+        #expect(source != mine && source != url)
+        #expect(try text(at: source) == "edited")
+        #expect(model.changes.additions.map(\.sourceURL) == [source])
+        #expect(model.changedOpenedFiles().isEmpty)
+        #expect(try text(at: mine) == "mine")
+        #expect(try modificationDate(of: mine) == dated)
+
+        let reader = try await save(model)
+        let written = try await reader.extractToTemporaryFile("mine.txt")
+        #expect(try text(at: written) == "edited")
+        #expect(try text(at: mine) == "mine")
+        #expect(try modificationDate(of: mine) == dated)
+    }
+
+    /// Undo of the Update gives the added file its own source back; the copy still stands for it, so its next
+    /// change goes in again, unasked.
+    @Test func undoOfAnAddedFilesUpdateGivesItsSourceBack() async throws {
+        let (model, undoManager, mine) = try modelWithAnAddedFile()
+        defer { close(model) }
+        let url = try await model.copyForOpening("mine.txt")
+        try edit(url, to: "edited")
+        #expect(await model.applyWatchedChange(try tracked(url, in: model)))
+
+        undoManager.undo()
+        #expect(undoManager.undoActionName == String(localized: "Add", table: "Shared"))
+        #expect(model.item(at: "mine.txt")?.isPendingAddition == true)
+        #expect(try await model.localFileURL(for: "mine.txt", purpose: .preview) == mine)
+        #expect(model.changes.additions.map(\.sourceURL) == [mine])
+        #expect(!model.wouldReplace(try tracked(url, in: model)))
+
+        try Self.write("edited again", to: url, later: 120)
+        #expect(await model.applyWatchedChange(try tracked(url, in: model)))
+        #expect(try await contents(of: "mine.txt", in: model) == "edited again")
+        #expect(try text(at: mine) == "mine")
+    }
+
+    /// A file of an added folder opens as a copy too; its edit replaces only that file, and the save writes it
+    /// with the folder's other files, never touching the user's folder.
+    @Test func editOfAFileInAnAddedFolderReplacesOnlyThatFile() async throws {
+        let edited = try datedOwnFile("pics/a.txt", "a")
+        _ = try datedOwnFile("pics/b.txt", "b")
+        let undoManager = UndoManager()
+        undoManager.groupsByEvent = false
+        let model = ArchiveModel(newArchiveFormat: .zip, undoManager: undoManager,
+                                 openedFiles: OpenedFiles(in: copiesFolder))
+        defer { close(model) }
+        undoManager.beginUndoGrouping()
+        model.add([ownFolder.appendingPathComponent("pics", isDirectory: true)], to: "")
+        undoManager.endUndoGrouping()
+        let url = try await model.copyForOpening("pics/a.txt")
+        #expect(url != edited)
+        try edit(url, to: "edited")
+
+        #expect(await model.applyWatchedChange(try tracked(url, in: model)))
+        #expect(undoManager.undoActionName == "Update “a.txt”")
+        #expect(try await contents(of: "pics/a.txt", in: model) == "edited")
+        #expect(try await contents(of: "pics/b.txt", in: model) == "b")
+        #expect(try text(at: edited) == "a")
+
+        let reader = try await save(model)
+        let writtenA = try await reader.extractToTemporaryFile("pics/a.txt")
+        let writtenB = try await reader.extractToTemporaryFile("pics/b.txt")
+        #expect(try text(at: writtenA) == "edited")
+        #expect(try text(at: writtenB) == "b")
+        #expect(try text(at: edited) == "a")
+    }
+
+    /// Saved, the added file is an entry of the archive: the copy now stands for that entry (re-bound by the
+    /// save), so its next change updates the saved entry, as one step, and undo brings the saved bytes back.
+    @Test func editAfterTheAddedFileWasSavedUpdatesTheSavedEntry() async throws {
+        let (model, undoManager, mine) = try modelWithAnAddedFile()
+        defer { close(model) }
+        let url = try await model.copyForOpening("mine.txt")
+        _ = try await save(model)
+        #expect(model.item(at: "mine.txt")?.isPendingAddition == false)
+
+        try edit(url, to: "edited after the save")
+        #expect(await model.applyWatchedChange(try tracked(url, in: model)))
+        #expect(undoManager.undoActionName == "Update “mine.txt”")
+        #expect(model.item(at: "mine.txt")?.isPendingAddition == true)
+        #expect(try await contents(of: "mine.txt", in: model) == "edited after the save")
+        #expect(try text(at: mine) == "mine")
+
+        undoManager.undo()
+        #expect(model.item(at: "mine.txt")?.isPendingAddition == false)
+        #expect(try await contents(of: "mine.txt", in: model) == "mine")
+    }
+
+    /// Additions need a writable archive: a read-only one (RAR) takes none, so an added file never meets the
+    /// changes held for Save As.
+    @Test func readOnlyArchiveTakesNoAddedFile() async throws {
+        let mine = try datedOwnFile("mine.txt", "mine")
+        let model = makeModel(format: .rar)
+        defer { close(model) }
+        model.add([mine], to: "")
+        #expect(model.item(at: "mine.txt") == nil)
+        await #expect(throws: ArchiveError.self) { _ = try await model.copyForOpening("mine.txt") }
+    }
+
+    // MARK: - Changes held for Save As
+
+    /// A held copy saved again with the same bytes (a touch, an autosave) keeps the held change's date for the
+    /// latest-wins compare: a change of another copy of the item dated after that change, but before the touch,
+    /// still replaces it (edit +60 s, second copy's change +1800 s, touch +3600 s), and the superseded first copy
+    /// counts as seen. An earlier-dated change of the second copy (+30 s) still loses to the held one.
+    @Test func touchOfAHeldCopyKeepsTheHeldChangesDate() async throws {
+        let model = makeModel(format: .rar)
+        defer { close(model) }
+        let first = try await model.copyForOpening("readme.md")
+        let second = try await model.copyForOpening("readme.md")
+        // Watched, for the digests; never quiet long enough to apply anything by itself.
+        for url in [first, second] {
+            await model.openedFiles.watch(url, debounce: .seconds(3600)) { _ in false }
+        }
+        try Self.write("first edit", to: first, later: 60)
+        #expect(await model.holdWatchedChange(try tracked(first, in: model)) == .held)
+        try Self.write("first edit", to: first, later: 3600)
+        #expect(await model.holdWatchedChange(try tracked(first, in: model)) == .held)
+        #expect(model.heldUpdates.map(\.copy) == [first])
+
+        // A change of the second copy dated before the held change (+30 s) still loses: the +30 s step proves the
+        // held date wasn't dropped. The +1800 s step below is what proves the touch didn't move it to +3600 s.
+        try Self.write("second early edit", to: second, later: 30)
+        #expect(await model.holdWatchedChange(try tracked(second, in: model)) == .notHeld)
+        #expect(model.heldUpdates.map(\.copy) == [first])
+        try Self.write("second edit", to: second, later: 1800)
+        #expect(await model.holdWatchedChange(try tracked(second, in: model)) == .held)
+        #expect(model.heldUpdates.map(\.copy) == [second])
+        // The superseded first copy counts as seen at its touched state: only the second is left unseen.
+        #expect(model.changedOpenedFiles().map(\.url) == [second])
+    }
+
     // MARK: - Names already in the archive
 
     private static let photos = [file("photo.png"), file("photo.jpg")]
@@ -685,7 +908,7 @@ struct OpenedFileModelTests {
     }
 
     private func contents(of path: String, in model: ArchiveModel) async throws -> String {
-        String(decoding: try Data(contentsOf: try await model.localFileURL(for: path)), as: UTF8.self)
+        String(decoding: try Data(contentsOf: try await model.localFileURL(for: path, purpose: .preview)), as: UTF8.self)
     }
 
     /// Probe: a new item named like a different archive item never replaces it unasked.
@@ -853,7 +1076,7 @@ struct OpenedFileModelTests {
         undoManager.beginUndoGrouping()
         #expect(await model.update(from: again) == false)
         undoManager.endUndoGrouping()
-        #expect(try await model.localFileURL(for: "photo 2.jpg") == mine)
+        #expect(try await model.localFileURL(for: "photo 2.jpg", purpose: .preview) == mine)
         #expect(model.changes.removedPaths.isEmpty)
     }
 
@@ -1310,6 +1533,53 @@ struct OpenedFileModelTests {
         let paths = model.openedFiles.files.map { Array($0.path.unicodeScalars) }
         #expect(paths == ["X/b", "X/" + name].map { Array($0.unicodeScalars) })
     }
+
+    // MARK: Edits made in the preview (iOS Markup)
+
+    /// Quick Look's edited copy goes in at the previewed item's place as one step "Update “name”", as a
+    /// snapshot named as the item: the edited copy itself (Quick Look's) is left alone, and undo brings the
+    /// item back.
+    @Test func previewEditGoesInAsOneNamedUpdate() async throws {
+        let undoManager = UndoManager()
+        undoManager.groupsByEvent = false
+        let model = makeModel(undoManager: undoManager)
+        defer { close(model) }
+        try FileManager.default.createDirectory(at: ownFolder, withIntermediateDirectories: true)
+        let edited = ownFolder.appendingPathComponent("notes-markup.txt")
+        try Data("marked up".utf8).write(to: edited)
+
+        undoManager.beginUndoGrouping()
+        let snapshot = try #require(await model.updateFromPreview("docs/notes.txt", edited: edited))
+        undoManager.endUndoGrouping()
+
+        #expect(snapshot != edited && snapshot.lastPathComponent == "notes.txt")
+        #expect(model.item(at: "docs/notes.txt")?.isPendingAddition == true)
+        #expect(model.changes.additions.map(\.sourceURL) == [snapshot])
+        #expect(try await model.localFileURL(for: "docs/notes.txt", purpose: .preview) == snapshot)
+        #expect(String(decoding: try Data(contentsOf: snapshot), as: UTF8.self) == "marked up")
+        #expect(FileManager.default.fileExists(atPath: edited.path), "Quick Look's copy was moved")
+        #expect(model.openedFiles.files.isEmpty, "a preview edit isn't an opened copy to review on close")
+        #expect(undoManager.undoActionName == "Update “notes.txt”")
+        #expect(undoManager.canUndo && !undoManager.canRedo)
+
+        undoManager.undo()
+        #expect(model.item(at: "docs/notes.txt")?.isPendingAddition == false)
+        #expect(!model.hasChanges)
+    }
+
+    /// A read-only archive, a folder or a missing item takes no preview edit: nothing changes.
+    @Test(arguments: [(ArchiveFormat.rar, "docs/notes.txt"), (.zip, "docs"), (.zip, "gone.txt")])
+    func previewEditIsRefused(format: ArchiveFormat, path: String) async throws {
+        let model = makeModel(format: format)
+        defer { close(model) }
+        try FileManager.default.createDirectory(at: ownFolder, withIntermediateDirectories: true)
+        let edited = ownFolder.appendingPathComponent("edited.txt")
+        try Data("marked up".utf8).write(to: edited)
+
+        #expect(await model.updateFromPreview(path, edited: edited) == nil)
+        #expect(!model.hasChanges)
+        #expect(copyFolders().isEmpty, "a refused edit left a snapshot behind")
+    }
 }
 
 /// A `FakeReader` whose `extractToTemporaryFile` signals `started`, then waits for `release`.
@@ -1347,5 +1617,767 @@ private final class Calls: @unchecked Sendable {
             calls += 1
             return calls
         }
+    }
+}
+
+/// Where the Open With copies go (#3 slice 7): on macOS a `Kernir-OpenWith` folder in the per-user cache folder,
+/// outside the sandbox container, since Preview detaches (Save As) a copy inside the opening app's container; the
+/// temporary folder when that folder can't be had. And the launch sweep of the copies a crashed run left.
+/// Every test works in a scratch folder of its own: none touches the real cache folder.
+struct OpenedFilesLocationTests {
+    private let scratch = FileManager.default.temporaryDirectory
+        .appendingPathComponent("OpenedFilesLocationTests-\(UUID().uuidString)", isDirectory: true)
+
+    private func makeScratch() throws {
+        try FileManager.default.createDirectory(at: scratch, withIntermediateDirectories: true)
+    }
+
+    #if os(macOS)
+    /// The per-user cache folder (confstr) is outside the temporary folder (in the sandbox: outside the container),
+    /// and the copies' folder in it ends in `Kernir-OpenWith`. Paths only: nothing is made.
+    @Test func copiesFolderIsInTheUserCacheFolderOutsideTheTemporaryFolder() throws {
+        let cache = try #require(OpenedFiles.userCacheDirectory())
+        let folder = try #require(OpenedFiles.openWithFolder)
+        #expect(folder.lastPathComponent == OpenedFiles.openWithFolderName)
+        #expect(OpenedFiles.openWithFolderName == "Kernir-OpenWith")
+        #expect(folder.deletingLastPathComponent().standardizedFileURL.path == cache.standardizedFileURL.path)
+        let temporary = FileManager.default.temporaryDirectory.resolvingSymlinksInPath().standardizedFileURL.path
+        let resolved = folder.resolvingSymlinksInPath().standardizedFileURL.path
+        #expect(!resolved.hasPrefix(temporary + "/") && resolved != temporary)
+        #expect(!cache.path.contains("/Library/Containers/"))
+    }
+    #endif
+
+    /// With a cache folder, the copies go in its `Kernir-OpenWith` folder, made when missing.
+    @Test func parentIsTheOpenWithFolderOfTheCacheFolder() throws {
+        try makeScratch()
+        defer { try? FileManager.default.removeItem(at: scratch) }
+        let cache = scratch.appendingPathComponent("C", isDirectory: true)
+        let temporary = scratch.appendingPathComponent("T", isDirectory: true)
+        let parent = OpenedFiles.parent(cacheDirectory: cache, temporaryDirectory: temporary)
+        #expect(parent.standardizedFileURL.path
+                == cache.appendingPathComponent("Kernir-OpenWith").standardizedFileURL.path)
+        var isDirectory: ObjCBool = false
+        #expect(FileManager.default.fileExists(atPath: parent.path, isDirectory: &isDirectory) && isDirectory.boolValue)
+        // Made already: the same folder again.
+        #expect(OpenedFiles.parent(cacheDirectory: cache, temporaryDirectory: temporary).standardizedFileURL.path
+                == parent.standardizedFileURL.path)
+    }
+
+    /// No cache folder (confstr failed), or one where the folder can't be made: the temporary folder, as before.
+    @Test func parentFallsBackToTheTemporaryFolder() throws {
+        try makeScratch()
+        defer { try? FileManager.default.removeItem(at: scratch) }
+        let temporary = scratch.appendingPathComponent("T", isDirectory: true)
+        #expect(OpenedFiles.parent(cacheDirectory: nil, temporaryDirectory: temporary) == temporary)
+        // A file where the cache folder should be: nothing can be made in it.
+        let blocked = scratch.appendingPathComponent("C")
+        try Data("x".utf8).write(to: blocked)
+        #expect(OpenedFiles.parent(cacheDirectory: blocked, temporaryDirectory: temporary) == temporary)
+        // A file named Kernir-OpenWith in the cache folder: not a folder, so not used.
+        let cache = scratch.appendingPathComponent("C2", isDirectory: true)
+        try FileManager.default.createDirectory(at: cache, withIntermediateDirectories: true)
+        try Data("x".utf8).write(to: cache.appendingPathComponent("Kernir-OpenWith"))
+        #expect(OpenedFiles.parent(cacheDirectory: cache, temporaryDirectory: temporary) == temporary)
+    }
+
+    /// `OpenedFiles(in:)` keeps a given folder; only the default one is looked up, on first use.
+    @MainActor @Test func givenParentIsKept() {
+        #expect(OpenedFiles(in: scratch).parent == scratch)
+    }
+
+    /// The launch sweep deletes the `Kernir-<UUID>` folders older than the age, with what they hold, and nothing
+    /// else: a recent one (another instance's), other names, a file, a symlink to a folder.
+    @Test func removeLeftoversDeletesOnlyOldCopyFolders() throws {
+        try makeScratch()
+        defer { try? FileManager.default.removeItem(at: scratch) }
+        let fileManager = FileManager.default
+        let now = Date()
+        let old = now.addingTimeInterval(-OpenedFiles.leftoverMaxAge - 60)
+        // As a copy is made: its file keeps the source's older date, the folder is created then.
+        func folder(_ name: String, modified: Date) throws -> URL {
+            let url = scratch.appendingPathComponent(name, isDirectory: true)
+            try fileManager.createDirectory(at: url, withIntermediateDirectories: true)
+            let file = url.appendingPathComponent("dot.png")
+            try Data("copy".utf8).write(to: file)
+            try fileManager.setAttributes([.modificationDate: modified.addingTimeInterval(-60)], ofItemAtPath: file.path)
+            try fileManager.setAttributes([.creationDate: modified, .modificationDate: modified], ofItemAtPath: url.path)
+            return url
+        }
+        let stale = try folder("Kernir-\(UUID().uuidString)", modified: old)
+        let recent = try folder("Kernir-\(UUID().uuidString)", modified: now.addingTimeInterval(-60))
+        let preview = try folder("Kernir-Preview-\(UUID().uuidString)", modified: old)
+        let other = try folder("Kernir-notauuid", modified: old)
+        let target = try folder("target", modified: old)
+        let link = scratch.appendingPathComponent("Kernir-\(UUID().uuidString)")
+        try fileManager.createSymbolicLink(at: link, withDestinationURL: target)
+        let file = scratch.appendingPathComponent("Kernir-\(UUID().uuidString)")
+        try Data("x".utf8).write(to: file)
+        try fileManager.setAttributes([.modificationDate: old], ofItemAtPath: file.path)
+        // An old copy-named folder one level down (another folder's, not the swept one): left alone.
+        let nestedParent = scratch.appendingPathComponent("elsewhere", isDirectory: true)
+        try fileManager.createDirectory(at: nestedParent, withIntermediateDirectories: true)
+        let nested = nestedParent.appendingPathComponent("Kernir-\(UUID().uuidString)", isDirectory: true)
+        try fileManager.createDirectory(at: nested, withIntermediateDirectories: true)
+        try fileManager.setAttributes([.modificationDate: old], ofItemAtPath: nested.path)
+
+        OpenedFiles.removeLeftovers(in: scratch, now: now)
+
+        #expect(!fileManager.fileExists(atPath: stale.path))
+        for kept in [recent, preview, other, target, file, nested] {
+            #expect(fileManager.fileExists(atPath: kept.path), "\(kept.lastPathComponent) was deleted")
+        }
+        #expect((try? fileManager.destinationOfSymbolicLink(atPath: link.path)) != nil)
+        #expect(fileManager.fileExists(atPath: target.appendingPathComponent("dot.png").path))
+    }
+
+    /// A crashed run's copy the user edited in place (TextEdit writes the file, not the folder) is kept however old
+    /// the folder is: anything in it modified after the folder was created, at any depth (a package's file too).
+    /// An untouched one as old goes.
+    @Test func removeLeftoversKeepsEditedCopies() throws {
+        try makeScratch()
+        defer { try? FileManager.default.removeItem(at: scratch) }
+        let fileManager = FileManager.default
+        let now = Date()
+        let old = now.addingTimeInterval(-OpenedFiles.leftoverMaxAge - 3600)
+        func folder(edited: Date?, in package: Bool = false) throws -> URL {
+            let url = scratch.appendingPathComponent("Kernir-\(UUID().uuidString)", isDirectory: true)
+            let inner = package ? url.appendingPathComponent("note.rtfd", isDirectory: true) : url
+            try fileManager.createDirectory(at: inner, withIntermediateDirectories: true)
+            let file = inner.appendingPathComponent(package ? "TXT.rtf" : "note.txt")
+            try Data("copy".utf8).write(to: file)
+            let source = old.addingTimeInterval(-60)
+            try fileManager.setAttributes([.modificationDate: edited ?? source], ofItemAtPath: file.path)
+            if package {
+                try fileManager.setAttributes([.modificationDate: source], ofItemAtPath: inner.path)
+            }
+            try fileManager.setAttributes([.creationDate: old, .modificationDate: old], ofItemAtPath: url.path)
+            return url
+        }
+        let untouched = try folder(edited: nil)
+        let edited = try folder(edited: old.addingTimeInterval(60))
+        let editedPackage = try folder(edited: old.addingTimeInterval(60), in: true)
+
+        OpenedFiles.removeLeftovers(in: scratch, now: now)
+
+        #expect(!fileManager.fileExists(atPath: untouched.path))
+        #expect(fileManager.fileExists(atPath: edited.appendingPathComponent("note.txt").path))
+        #expect(fileManager.fileExists(atPath: editedPackage.appendingPathComponent("note.rtfd/TXT.rtf").path))
+    }
+
+    /// A symlink at the swept folder's path is not followed: what it points to keeps its old copy folders.
+    @Test func removeLeftoversDoesNotFollowASymlinkedFolder() throws {
+        try makeScratch()
+        defer { try? FileManager.default.removeItem(at: scratch) }
+        let fileManager = FileManager.default
+        let target = scratch.appendingPathComponent("target", isDirectory: true)
+        let stale = target.appendingPathComponent("Kernir-\(UUID().uuidString)", isDirectory: true)
+        try fileManager.createDirectory(at: stale, withIntermediateDirectories: true)
+        let old = Date().addingTimeInterval(-OpenedFiles.leftoverMaxAge - 3600)
+        try fileManager.setAttributes([.creationDate: old, .modificationDate: old], ofItemAtPath: stale.path)
+        let link = scratch.appendingPathComponent(OpenedFiles.openWithFolderName)
+        try fileManager.createSymbolicLink(at: link, withDestinationURL: target)
+
+        OpenedFiles.removeLeftovers(in: link)
+
+        #expect(fileManager.fileExists(atPath: stale.path))
+    }
+
+    /// A symlink named Kernir-OpenWith in the cache folder (to a folder, or dangling) is not used: the copies go in the
+    /// temporary folder, and the link stays as it was.
+    @Test func parentIgnoresASymlinkedOpenWithFolder() throws {
+        try makeScratch()
+        defer { try? FileManager.default.removeItem(at: scratch) }
+        let fileManager = FileManager.default
+        let temporary = scratch.appendingPathComponent("T", isDirectory: true)
+        let target = scratch.appendingPathComponent("target", isDirectory: true)
+        try fileManager.createDirectory(at: target, withIntermediateDirectories: true)
+        for (name, destination) in [("C", target), ("C2", scratch.appendingPathComponent("missing", isDirectory: true))] {
+            let cache = scratch.appendingPathComponent(name, isDirectory: true)
+            try fileManager.createDirectory(at: cache, withIntermediateDirectories: true)
+            let link = cache.appendingPathComponent(OpenedFiles.openWithFolderName)
+            try fileManager.createSymbolicLink(at: link, withDestinationURL: destination)
+            #expect(OpenedFiles.parent(cacheDirectory: cache, temporaryDirectory: temporary) == temporary, "\(name)")
+            #expect(try fileManager.destinationOfSymbolicLink(atPath: link.path) == destination.path)
+        }
+        #expect(!fileManager.fileExists(atPath: scratch.appendingPathComponent("missing").path))
+    }
+
+    /// Ages a copy's folder as a crashed run's would be: created and modified `old`, what it holds older still.
+    private func ageCopyFolder(_ folder: URL, to old: Date) throws {
+        let fileManager = FileManager.default
+        for name in try fileManager.contentsOfDirectory(atPath: folder.path) {
+            try fileManager.setAttributes([.modificationDate: old.addingTimeInterval(-60)],
+                                          ofItemAtPath: folder.appendingPathComponent(name).path)
+        }
+        try fileManager.setAttributes([.creationDate: old, .modificationDate: old], ofItemAtPath: folder.path)
+    }
+
+    /// The copy folder a live `OpenedFiles` keeps (another instance's, `open -n`) is flock'd: the sweep leaves it
+    /// however old and untouched, and takes an unheld stale one next to it. `close()` releases the lock: the folder,
+    /// moved aside so close can't delete it and put back, is then swept.
+    @MainActor @Test func removeLeftoversLeavesAFolderALiveOpenedFilesHolds() async throws {
+        try makeScratch()
+        defer { try? FileManager.default.removeItem(at: scratch) }
+        let fileManager = FileManager.default
+        let source = scratch.appendingPathComponent("source.txt")
+        try Data("copy".utf8).write(to: source)
+        let parent = scratch.appendingPathComponent("OpenWith", isDirectory: true)
+        let opened = OpenedFiles(in: parent)
+        let copy = try await opened.copy(source, named: "note.txt", path: "note.txt",
+                                         item: .saved(size: 4, modified: nil, isDirectory: false), asOf: 0)
+        let folder = copy.deletingLastPathComponent()
+        let now = Date()
+        let old = now.addingTimeInterval(-OpenedFiles.leftoverMaxAge - 3600)
+        try ageCopyFolder(folder, to: old)
+        let stale = parent.appendingPathComponent("Kernir-\(UUID().uuidString)", isDirectory: true)
+        try fileManager.createDirectory(at: stale, withIntermediateDirectories: true)
+        try Data("copy".utf8).write(to: stale.appendingPathComponent("note.txt"))
+        try ageCopyFolder(stale, to: old)
+
+        OpenedFiles.removeLeftovers(in: parent, now: now)
+
+        #expect(fileManager.fileExists(atPath: copy.path))
+        #expect(!fileManager.fileExists(atPath: stale.path))
+
+        let aside = scratch.appendingPathComponent("aside", isDirectory: true)
+        try fileManager.moveItem(at: folder, to: aside)
+        opened.close()
+        try fileManager.moveItem(at: aside, to: folder)
+        try ageCopyFolder(folder, to: old)
+
+        OpenedFiles.removeLeftovers(in: parent, now: now)
+
+        #expect(!fileManager.fileExists(atPath: folder.path))
+    }
+
+    /// A lock holds the folder it locked, not another folder put at its path since (nor a symlink to it), so a
+    /// folder swapped in after the lock is never taken for it.
+    @Test func openedFolderLockHoldsOnlyTheFolderItLocked() throws {
+        try makeScratch()
+        defer { try? FileManager.default.removeItem(at: scratch) }
+        let fileManager = FileManager.default
+        let folder = scratch.appendingPathComponent("Kernir-\(UUID().uuidString)", isDirectory: true)
+        try fileManager.createDirectory(at: folder, withIntermediateDirectories: true)
+        let lock = try #require(OpenedFolderLock(folder))
+        #expect(lock.isHolding(folder))
+
+        let aside = scratch.appendingPathComponent("aside", isDirectory: true)
+        try fileManager.moveItem(at: folder, to: aside)
+        #expect(!lock.isHolding(folder))
+        try fileManager.createSymbolicLink(at: folder, withDestinationURL: aside)
+        #expect(!lock.isHolding(folder))
+        try fileManager.removeItem(at: folder)
+        try fileManager.createDirectory(at: folder, withIntermediateDirectories: true)
+        #expect(!lock.isHolding(folder))
+        #expect(lock.isHolding(aside))
+    }
+
+    /// Why `folder`, which a sweep should have taken, stays: whether its lock (`OpenedFolderLock`) can be taken now
+    /// (released at once), and each item in it, depth first (lstat: mode, age before `now`, or the errno of a failed
+    /// lstat or listing). For a failure message only.
+    private func leftoverDiagnosis(_ folder: URL, now: Date) -> String {
+        let lockable = OpenedFolderLock(folder) != nil  // Not kept: released with the expression.
+        var lines = ["lock takeable now: \(lockable)"]
+        func describe(_ url: URL, as name: String) {
+            var info = stat()
+            guard lstat(url.path, &info) == 0 else {
+                let code = errno
+                lines.append("\(name): lstat errno \(code) \(String(cString: strerror(code)))")
+                return
+            }
+            let age = Int(now.timeIntervalSince1970) - info.st_mtimespec.tv_sec
+            lines.append("\(name): mode \(String(info.st_mode, radix: 8)) mtime \(age) s before now")
+            guard info.st_mode & S_IFMT == S_IFDIR else { return }
+            guard let directory = opendir(url.path) else {
+                let code = errno
+                lines.append("\(name)/: opendir errno \(code) \(String(cString: strerror(code)))")
+                return
+            }
+            var names: [String] = []
+            while let entry = readdir(directory) {
+                let entryName = withUnsafeBytes(of: entry.pointee.d_name) { bytes in
+                    String(decoding: bytes.prefix(Int(entry.pointee.d_namlen)), as: UTF8.self)
+                }
+                if entryName != "." && entryName != ".." { names.append(entryName) }
+            }
+            closedir(directory)
+            for entryName in names.sorted() {
+                describe(url.appendingPathComponent(entryName), as: "\(name)/\(entryName)")
+            }
+        }
+        describe(folder, as: folder.lastPathComponent)
+        return lines.joined(separator: "; ")
+    }
+
+    /// Sets the modification date of `url` itself, a symlink not followed (lutimes).
+    private func setLinkDate(_ url: URL, to date: Date) {
+        let time = timeval(tv_sec: Int(date.timeIntervalSince1970), tv_usec: 0)
+        var times = [time, time]
+        #expect(lutimes(url.path, &times) == 0)
+    }
+
+    /// The sweep deletes through the lock, not by path: `removeFolder(named:in:)` deletes nothing while another
+    /// folder has the locked folder's name (the locked one moved aside), and the locked folder, with what it holds,
+    /// once it has it again. A symlink inside it is unlinked, never followed.
+    @Test func openedFolderLockRemovesOnlyTheFolderItLocked() throws {
+        try makeScratch()
+        defer { try? FileManager.default.removeItem(at: scratch) }
+        let fileManager = FileManager.default
+        let name = "Kernir-\(UUID().uuidString)"
+        let folder = scratch.appendingPathComponent(name, isDirectory: true)
+        try fileManager.createDirectory(at: folder.appendingPathComponent("sub"), withIntermediateDirectories: true)
+        try Data("copy".utf8).write(to: folder.appendingPathComponent("sub/note.txt"))
+        let target = scratch.appendingPathComponent("target", isDirectory: true)
+        try fileManager.createDirectory(at: target, withIntermediateDirectories: true)
+        try Data("mine".utf8).write(to: target.appendingPathComponent("mine.txt"))
+        try fileManager.createSymbolicLink(at: folder.appendingPathComponent("sub/link"), withDestinationURL: target)
+        let lock = try #require(OpenedFolderLock(folder))
+
+        let aside = scratch.appendingPathComponent("aside", isDirectory: true)
+        try fileManager.moveItem(at: folder, to: aside)
+        try fileManager.createDirectory(at: folder, withIntermediateDirectories: true)
+        try Data("other".utf8).write(to: folder.appendingPathComponent("other.txt"))
+        #expect(!lock.removeFolder(named: name, in: scratch))
+        #expect(fileManager.fileExists(atPath: folder.appendingPathComponent("other.txt").path))
+        #expect(fileManager.fileExists(atPath: aside.appendingPathComponent("sub/note.txt").path))
+
+        try fileManager.removeItem(at: folder)
+        try fileManager.moveItem(at: aside, to: folder)
+        #expect(lock.removeFolder(named: name, in: scratch))
+        #expect(!fileManager.fileExists(atPath: folder.path))
+        #expect(fileManager.fileExists(atPath: target.appendingPathComponent("mine.txt").path))
+    }
+
+    /// A `DeviceOf` that puts the item named `name` on another volume (as a volume mounted there is: a mount point's
+    /// st_dev is the mounted volume's); every other item keeps its own st_dev. Tests mount nothing.
+    private static func onAnotherVolume(_ name: String) -> OpenedFolderLock.DeviceOf {
+        { itemName, info in itemName == name ? info.st_dev &+ 1 : info.st_dev }
+    }
+
+    /// An old `Kernir-<UUID>` folder on another volume than the swept folder (a volume mounted at its name) is never
+    /// listed, so neither sweep enters or empties it; an old one next to it, on the folder's own volume, is.
+    @Test func leftoversSkipsAFolderOnAnotherVolume() throws {
+        try makeScratch()
+        defer { try? FileManager.default.removeItem(at: scratch) }
+        let fileManager = FileManager.default
+        let now = Date()
+        let old = now.addingTimeInterval(-OpenedFiles.leftoverMaxAge - 3600)
+        let mounted = "Kernir-\(UUID().uuidString)"
+        let stale = "Kernir-\(UUID().uuidString)"
+        for name in [mounted, stale] {
+            let folder = scratch.appendingPathComponent(name, isDirectory: true)
+            try fileManager.createDirectory(at: folder, withIntermediateDirectories: true)
+            try Data("copy".utf8).write(to: folder.appendingPathComponent("note.txt"))
+            try ageCopyFolder(folder, to: old)
+        }
+
+        let listed = OpenedFiles.leftovers(in: scratch, olderThan: OpenedFiles.leftoverMaxAge, now: now,
+                                           deviceOf: Self.onAnotherVolume(mounted))
+
+        #expect(listed.map(\.name) == [stale])
+        // On one volume, both are listed.
+        #expect(OpenedFiles.leftovers(in: scratch, olderThan: OpenedFiles.leftoverMaxAge, now: now)
+            .map(\.name).sorted() == [mounted, stale].sorted())
+    }
+
+    /// A locked folder on another volume than its parent (a volume mounted at its name) is never emptied, deleted or
+    /// changed: `removeFolder(named:in:)` fails, and the folder keeps everything in it, files at its top included, and
+    /// its exact mode (0555: no u+w added). Locked on its parent's volume, the same folder goes.
+    @Test func openedFolderLockNeverEmptiesAFolderOnAnotherVolume() throws {
+        try makeScratch()
+        defer { try? FileManager.default.removeItem(at: scratch) }
+        let fileManager = FileManager.default
+        let name = "Kernir-\(UUID().uuidString)"
+        let folder = scratch.appendingPathComponent(name, isDirectory: true)
+        try fileManager.createDirectory(at: folder.appendingPathComponent("sub"), withIntermediateDirectories: true)
+        try Data("copy".utf8).write(to: folder.appendingPathComponent("note.txt"))
+        try Data("copy".utf8).write(to: folder.appendingPathComponent("sub/inner.txt"))
+        do {
+            // Scoped: its flock goes with it, so the lock below can take the folder.
+            let lock = try #require(OpenedFolderLock(folder, deviceOf: Self.onAnotherVolume(name)))
+            // Restored when this scope ends, before the control below and the scratch folder's removal.
+            defer { _ = chmod(folder.path, 0o755) }
+            #expect(chmod(folder.path, 0o555) == 0)
+
+            #expect(!lock.removeFolder(named: name, in: scratch))
+
+            #expect(fileManager.fileExists(atPath: folder.appendingPathComponent("note.txt").path))
+            #expect(fileManager.fileExists(atPath: folder.appendingPathComponent("sub/inner.txt").path))
+            var status = stat()
+            #expect(lstat(folder.path, &status) == 0 && status.st_mode & 0o7777 == 0o555)
+        }
+
+        // On its parent's volume (the real st_dev), the same folder goes, with everything in it.
+        let sameVolume = try #require(OpenedFolderLock(folder))
+        #expect(sameVolume.removeFolder(named: name, in: scratch))
+        #expect(!fileManager.fileExists(atPath: folder.path))
+    }
+
+    /// A subfolder of the locked folder on another volume (a volume mounted there) is never entered or changed: it
+    /// stays with what it holds and its exact mode (0555: no u+w added), so the locked folder stays too and
+    /// `removeFolder(named:in:)` fails; the rest of it goes.
+    @Test func openedFolderLockNeverEntersASubfolderOnAnotherVolume() throws {
+        try makeScratch()
+        defer { try? FileManager.default.removeItem(at: scratch) }
+        let fileManager = FileManager.default
+        let name = "Kernir-\(UUID().uuidString)"
+        let folder = scratch.appendingPathComponent(name, isDirectory: true)
+        try fileManager.createDirectory(at: folder.appendingPathComponent("mounted"), withIntermediateDirectories: true)
+        try fileManager.createDirectory(at: folder.appendingPathComponent("sub"), withIntermediateDirectories: true)
+        try Data("theirs".utf8).write(to: folder.appendingPathComponent("mounted/theirs.txt"))
+        try Data("copy".utf8).write(to: folder.appendingPathComponent("note.txt"))
+        try Data("copy".utf8).write(to: folder.appendingPathComponent("sub/inner.txt"))
+        let mounted = folder.appendingPathComponent("mounted", isDirectory: true)
+        // Restored before the scratch folder's removal (defers run last first), whatever the removal left.
+        defer { _ = chmod(mounted.path, 0o755) }
+        #expect(chmod(mounted.path, 0o555) == 0)
+        let lock = try #require(OpenedFolderLock(folder, deviceOf: Self.onAnotherVolume("mounted")))
+
+        #expect(!lock.removeFolder(named: name, in: scratch))
+
+        #expect(fileManager.fileExists(atPath: folder.appendingPathComponent("mounted/theirs.txt").path))
+        var status = stat()
+        #expect(lstat(mounted.path, &status) == 0 && status.st_mode & 0o7777 == 0o555)
+        #expect(!fileManager.fileExists(atPath: folder.appendingPathComponent("note.txt").path))
+        #expect(!fileManager.fileExists(atPath: folder.appendingPathComponent("sub").path))
+    }
+
+    /// `removeFolder(named:in:)` takes a locked folder holding a 0000 subfolder with a file in it: the subfolder is
+    /// made u+rwx, emptied and removed, then the folder itself goes.
+    @Test func openedFolderLockRemovesAFolderWithAnUnreadableSubfolder() throws {
+        try makeScratch()
+        defer { try? FileManager.default.removeItem(at: scratch) }
+        let fileManager = FileManager.default
+        let name = "Kernir-\(UUID().uuidString)"
+        let folder = scratch.appendingPathComponent(name, isDirectory: true)
+        let sub = folder.appendingPathComponent("sub", isDirectory: true)
+        try fileManager.createDirectory(at: sub, withIntermediateDirectories: true)
+        try Data("copy".utf8).write(to: sub.appendingPathComponent("inner.txt"))
+        // Restored before the scratch folder's removal (defers run last first), if the removal left anything.
+        defer { _ = chmod(sub.path, 0o755) }
+        #expect(chmod(sub.path, 0) == 0)
+        let lock = try #require(OpenedFolderLock(folder))
+
+        #expect(lock.removeFolder(named: name, in: scratch))
+
+        #expect(!fileManager.fileExists(atPath: folder.path))
+    }
+
+    /// An old, untouched copy folder someone holds the lock of keeps all it holds; with the lock gone it is swept.
+    /// It shows a held lock keeps the folder whole, not that the sweep locks before it looks (a sweep that looked
+    /// first would keep it too): that order has no deterministic test here.
+    @Test func removeLeftoversKeepsTheContentsOfALockedFolder() throws {
+        try makeScratch()
+        defer { try? FileManager.default.removeItem(at: scratch) }
+        let fileManager = FileManager.default
+        let folder = scratch.appendingPathComponent("Kernir-\(UUID().uuidString)", isDirectory: true)
+        try fileManager.createDirectory(at: folder.appendingPathComponent("sub"), withIntermediateDirectories: true)
+        try Data("copy".utf8).write(to: folder.appendingPathComponent("note.txt"))
+        try Data("copy".utf8).write(to: folder.appendingPathComponent("sub/inner.txt"))
+        let now = Date()
+        let old = now.addingTimeInterval(-OpenedFiles.leftoverMaxAge - 3600)
+        try fileManager.setAttributes([.modificationDate: old.addingTimeInterval(-60)],
+                                      ofItemAtPath: folder.appendingPathComponent("sub/inner.txt").path)
+        try ageCopyFolder(folder, to: old)
+
+        do {  // The lock goes with this scope.
+            let lock = try #require(OpenedFolderLock(folder))
+            withExtendedLifetime(lock) {
+                OpenedFiles.removeLeftovers(in: scratch, now: now)
+                #expect(fileManager.fileExists(atPath: folder.appendingPathComponent("note.txt").path))
+                #expect(fileManager.fileExists(atPath: folder.appendingPathComponent("sub/inner.txt").path))
+            }
+        }
+
+        OpenedFiles.removeLeftovers(in: scratch, now: now)
+
+        #expect(!fileManager.fileExists(atPath: folder.path))
+    }
+
+    /// An old copy folder with a subfolder the sweep can't read is not untouched (what it holds can't be looked at):
+    /// it keeps everything, the readable file next to the subfolder too. Once readable again, it is swept.
+    @Test func removeLeftoversKeepsAFolderWithAnUnreadableSubfolder() throws {
+        try makeScratch()
+        defer { try? FileManager.default.removeItem(at: scratch) }
+        let fileManager = FileManager.default
+        let folder = scratch.appendingPathComponent("Kernir-\(UUID().uuidString)", isDirectory: true)
+        let sub = folder.appendingPathComponent("sub", isDirectory: true)
+        try fileManager.createDirectory(at: sub, withIntermediateDirectories: true)
+        try Data("copy".utf8).write(to: folder.appendingPathComponent("note.txt"))
+        try Data("copy".utf8).write(to: sub.appendingPathComponent("inner.txt"))
+        let now = Date()
+        let old = now.addingTimeInterval(-OpenedFiles.leftoverMaxAge - 3600)
+        try fileManager.setAttributes([.modificationDate: old.addingTimeInterval(-60)],
+                                      ofItemAtPath: sub.appendingPathComponent("inner.txt").path)
+        try ageCopyFolder(folder, to: old)
+        // chmod dates nothing (it changes the status time only), so the folder still looks untouched by date.
+        try fileManager.setAttributes([.posixPermissions: 0], ofItemAtPath: sub.path)
+        // Runs before the scratch folder's removal (defers run last first), so that removal can go in.
+        defer { try? fileManager.setAttributes([.posixPermissions: 0o755], ofItemAtPath: sub.path) }
+
+        OpenedFiles.removeLeftovers(in: scratch, now: now)
+
+        #expect(fileManager.fileExists(atPath: folder.appendingPathComponent("note.txt").path))
+        #expect(fileManager.fileExists(atPath: sub.path))
+
+        try fileManager.setAttributes([.posixPermissions: 0o755], ofItemAtPath: sub.path)
+        OpenedFiles.removeLeftovers(in: scratch, now: now)
+
+        // If the folder stays, the message tells why: whether its lock can be taken now, and what it still holds
+        // (a sweep that never started on it keeps note.txt; one that stopped part way doesn't).
+        #expect(!fileManager.fileExists(atPath: folder.path), "\(leftoverDiagnosis(folder, now: now))")
+    }
+
+    /// An old, untouched copy folder that is read-only (0555), with a read-only subfolder holding a file and a symlink
+    /// to a read-only folder outside, and a symlink of its own to another (0500), is swept whole (each folder made
+    /// writable first, as `ExclusiveCopy.removeItem` does); each symlink is unlinked, never followed, a chmod of a
+    /// level's entries too: its target keeps its exact mode (no u+w added) and what it holds.
+    @Test func removeLeftoversTakesAFolderWithReadOnlySubfolders() throws {
+        try makeScratch()
+        defer { try? FileManager.default.removeItem(at: scratch) }
+        let fileManager = FileManager.default
+        let now = Date()
+        let old = now.addingTimeInterval(-OpenedFiles.leftoverMaxAge - 3600)
+        let target = scratch.appendingPathComponent("target", isDirectory: true)
+        try fileManager.createDirectory(at: target, withIntermediateDirectories: true)
+        try Data("mine".utf8).write(to: target.appendingPathComponent("mine.txt"))
+        let folder = scratch.appendingPathComponent("Kernir-\(UUID().uuidString)", isDirectory: true)
+        let sub = folder.appendingPathComponent("sub", isDirectory: true)
+        try fileManager.createDirectory(at: sub, withIntermediateDirectories: true)
+        try Data("copy".utf8).write(to: sub.appendingPathComponent("inner.txt"))
+        let link = sub.appendingPathComponent("link")
+        try fileManager.createSymbolicLink(at: link, withDestinationURL: target)
+        let topTarget = scratch.appendingPathComponent("top-target", isDirectory: true)
+        try fileManager.createDirectory(at: topTarget, withIntermediateDirectories: true)
+        try Data("top".utf8).write(to: topTarget.appendingPathComponent("top.txt"))
+        let topLink = folder.appendingPathComponent("top-link")
+        try fileManager.createSymbolicLink(at: topLink, withDestinationURL: topTarget)
+        try fileManager.setAttributes([.modificationDate: old.addingTimeInterval(-60)],
+                                      ofItemAtPath: sub.appendingPathComponent("inner.txt").path)
+        setLinkDate(link, to: old.addingTimeInterval(-60))
+        setLinkDate(topLink, to: old.addingTimeInterval(-60))
+        try ageCopyFolder(folder, to: old)
+        // Restored before the scratch folder's removal (defers run last first), whatever the sweep left.
+        defer {
+            for url in [sub, folder, target, topTarget] { _ = chmod(url.path, 0o755) }
+        }
+        // chmod dates nothing: the folder still looks old and untouched. Neither target has u+w, so a chmod that
+        // followed a symlink would show in its mode.
+        #expect(chmod(target.path, 0o555) == 0)
+        #expect(chmod(topTarget.path, 0o500) == 0)
+        #expect(chmod(sub.path, 0o555) == 0)
+        #expect(chmod(folder.path, 0o555) == 0)
+
+        OpenedFiles.removeLeftovers(in: scratch, now: now)
+
+        #expect(!fileManager.fileExists(atPath: folder.path))
+        var status = stat()
+        #expect(lstat(target.path, &status) == 0 && status.st_mode & 0o7777 == 0o555)
+        #expect(try String(contentsOf: target.appendingPathComponent("mine.txt"), encoding: .utf8) == "mine")
+        status = stat()
+        #expect(lstat(topTarget.path, &status) == 0 && status.st_mode & 0o7777 == 0o500)
+        #expect(try String(contentsOf: topTarget.appendingPathComponent("top.txt"), encoding: .utf8) == "top")
+    }
+
+    /// Symlinks in a swept folder (to a folder, to a file, one level down) are unlinked: what they point to stays.
+    @Test func removeLeftoversUnlinksSymlinksAndKeepsTheirTargets() throws {
+        try makeScratch()
+        defer { try? FileManager.default.removeItem(at: scratch) }
+        let fileManager = FileManager.default
+        let now = Date()
+        let old = now.addingTimeInterval(-OpenedFiles.leftoverMaxAge - 3600)
+        let target = scratch.appendingPathComponent("target", isDirectory: true)
+        try fileManager.createDirectory(at: target, withIntermediateDirectories: true)
+        let mine = target.appendingPathComponent("mine.txt")
+        try Data("mine".utf8).write(to: mine)
+        try fileManager.setAttributes([.modificationDate: old.addingTimeInterval(-60)], ofItemAtPath: mine.path)
+        let folder = scratch.appendingPathComponent("Kernir-\(UUID().uuidString)", isDirectory: true)
+        let sub = folder.appendingPathComponent("sub", isDirectory: true)
+        try fileManager.createDirectory(at: sub, withIntermediateDirectories: true)
+        let links = [(folder.appendingPathComponent("folderLink"), target),
+                     (folder.appendingPathComponent("fileLink"), mine),
+                     (sub.appendingPathComponent("folderLink"), target)]
+        for (link, destination) in links {
+            try fileManager.createSymbolicLink(at: link, withDestinationURL: destination)
+            setLinkDate(link, to: old.addingTimeInterval(-60))
+        }
+        try fileManager.setAttributes([.modificationDate: old.addingTimeInterval(-60)], ofItemAtPath: sub.path)
+        try fileManager.setAttributes([.creationDate: old, .modificationDate: old], ofItemAtPath: folder.path)
+
+        OpenedFiles.removeLeftovers(in: scratch, now: now)
+
+        #expect(!fileManager.fileExists(atPath: folder.path))
+        #expect(try String(contentsOf: mine, encoding: .utf8) == "mine")
+        #expect(try fileManager.contentsOfDirectory(atPath: target.path) == ["mine.txt"])
+    }
+
+    /// `discard(_:)` releases the lock of the copy's folder: held, the aged folder stays; moved aside so discard
+    /// can't delete it, put back and aged again, it is swept.
+    @MainActor @Test func removeLeftoversTakesAFolderAfterDiscard() async throws {
+        try makeScratch()
+        defer { try? FileManager.default.removeItem(at: scratch) }
+        let fileManager = FileManager.default
+        let source = scratch.appendingPathComponent("source.txt")
+        try Data("copy".utf8).write(to: source)
+        let parent = scratch.appendingPathComponent("OpenWith", isDirectory: true)
+        let opened = OpenedFiles(in: parent)
+        defer { opened.close() }
+        let copy = try await opened.copy(source, named: "note.txt", path: "note.txt",
+                                         item: .saved(size: 4, modified: nil, isDirectory: false), asOf: 0)
+        let folder = copy.deletingLastPathComponent()
+        let now = Date()
+        let old = now.addingTimeInterval(-OpenedFiles.leftoverMaxAge - 3600)
+        try ageCopyFolder(folder, to: old)
+        OpenedFiles.removeLeftovers(in: parent, now: now)
+        #expect(fileManager.fileExists(atPath: copy.path))
+
+        let aside = scratch.appendingPathComponent("aside", isDirectory: true)
+        try fileManager.moveItem(at: folder, to: aside)
+        opened.discard(copy)
+        try fileManager.moveItem(at: aside, to: folder)
+        try ageCopyFolder(folder, to: old)
+
+        OpenedFiles.removeLeftovers(in: parent, now: now)
+
+        #expect(!fileManager.fileExists(atPath: folder.path))
+    }
+
+    /// `discardSnapshot(_:)` releases the lock of the snapshot's folder: held, the aged folder stays; moved aside
+    /// so discard can't delete it, put back and aged again, it is swept.
+    @MainActor @Test func removeLeftoversTakesAFolderAfterDiscardSnapshot() async throws {
+        try makeScratch()
+        defer { try? FileManager.default.removeItem(at: scratch) }
+        let fileManager = FileManager.default
+        let source = scratch.appendingPathComponent("source.txt")
+        try Data("copy".utf8).write(to: source)
+        let parent = scratch.appendingPathComponent("OpenWith", isDirectory: true)
+        let opened = OpenedFiles(in: parent)
+        defer { opened.close() }
+        _ = try await opened.copy(source, named: "note.txt", path: "note.txt",
+                                  item: .saved(size: 4, modified: nil, isDirectory: false), asOf: 0)
+        let snapshot = try await opened.snapshot(of: try #require(opened.files.first)).url
+        let folder = snapshot.deletingLastPathComponent()
+        let now = Date()
+        let old = now.addingTimeInterval(-OpenedFiles.leftoverMaxAge - 3600)
+        try ageCopyFolder(folder, to: old)
+        OpenedFiles.removeLeftovers(in: parent, now: now)
+        #expect(fileManager.fileExists(atPath: snapshot.path))
+
+        let aside = scratch.appendingPathComponent("aside", isDirectory: true)
+        try fileManager.moveItem(at: folder, to: aside)
+        opened.discardSnapshot(snapshot)
+        try fileManager.moveItem(at: aside, to: folder)
+        try ageCopyFolder(folder, to: old)
+
+        OpenedFiles.removeLeftovers(in: parent, now: now)
+
+        #expect(!fileManager.fileExists(atPath: folder.path))
+    }
+
+    /// Makes a copy in `parent` with an `OpenedFiles` that is gone when this returns, never closed.
+    @MainActor private func copyLeftBehind(of source: URL, in parent: URL) async throws -> URL {
+        let opened = OpenedFiles(in: parent)
+        return try await opened.copy(source, named: "note.txt", path: "note.txt",
+                                     item: .saved(size: 4, modified: nil, isDirectory: false), asOf: 0)
+    }
+
+    /// An `OpenedFiles` that goes away without `close()` releases its locks: its old copy folder, left behind as a
+    /// crashed run's, is swept.
+    @MainActor @Test func removeLeftoversTakesAFolderOfAnOpenedFilesGone() async throws {
+        try makeScratch()
+        defer { try? FileManager.default.removeItem(at: scratch) }
+        let source = scratch.appendingPathComponent("source.txt")
+        try Data("copy".utf8).write(to: source)
+        let parent = scratch.appendingPathComponent("OpenWith", isDirectory: true)
+        let folder = try await copyLeftBehind(of: source, in: parent).deletingLastPathComponent()
+        #expect(FileManager.default.fileExists(atPath: folder.path))
+        let now = Date()
+        try ageCopyFolder(folder, to: now.addingTimeInterval(-OpenedFiles.leftoverMaxAge - 3600))
+
+        OpenedFiles.removeLeftovers(in: parent, now: now)
+
+        #expect(!FileManager.default.fileExists(atPath: folder.path))
+    }
+
+    /// A missing folder (no copy was ever made there) is no error.
+    @Test func removeLeftoversInAMissingFolderDoesNothing() {
+        OpenedFiles.removeLeftovers(in: scratch.appendingPathComponent("missing", isDirectory: true))
+        #expect(!FileManager.default.fileExists(atPath: scratch.path))
+    }
+
+    /// The tests' folder of run folders (`ArchiveDocument.openedFilesParent`): a crashed run's old folder is swept
+    /// as the launch sweep sweeps a copies' folder, then taken itself once empty, in the same pass (its deletions date
+    /// it now). A run folder holding an edited copy keeps it and stays; a recent one (a live run's) and a symlinked
+    /// one are left alone.
+    @Test func removeLeftoverRunsSweepsOldRunFoldersThenTakesThemEmpty() throws {
+        try makeScratch()
+        defer { try? FileManager.default.removeItem(at: scratch) }
+        let fileManager = FileManager.default
+        let now = Date()
+        let old = now.addingTimeInterval(-OpenedFiles.leftoverMaxAge - 3600)
+        func run(_ url: URL, modified: Date, editedCopy: Bool = false) throws -> URL {
+            let copy = url.appendingPathComponent("Kernir-\(UUID().uuidString)", isDirectory: true)
+            try fileManager.createDirectory(at: copy, withIntermediateDirectories: true)
+            try Data("copy".utf8).write(to: copy.appendingPathComponent("note.txt"))
+            try ageCopyFolder(copy, to: old)
+            if editedCopy {
+                try fileManager.setAttributes([.modificationDate: old.addingTimeInterval(60)],
+                                              ofItemAtPath: copy.appendingPathComponent("note.txt").path)
+            }
+            try fileManager.setAttributes([.creationDate: old.addingTimeInterval(-3600), .modificationDate: modified],
+                                          ofItemAtPath: url.path)
+            return copy
+        }
+        func runFolder() -> URL { scratch.appendingPathComponent("Kernir-\(UUID().uuidString)", isDirectory: true) }
+        let crashed = runFolder()
+        _ = try run(crashed, modified: old)
+        let edited = runFolder()
+        let editedCopy = try run(edited, modified: old, editedCopy: true)
+        let recent = runFolder()
+        let recentCopy = try run(recent, modified: now.addingTimeInterval(-60))
+        let target = scratch.appendingPathComponent("target", isDirectory: true)
+        let targetCopy = try run(target, modified: old)
+        let link = runFolder()
+        try fileManager.createSymbolicLink(at: link, withDestinationURL: target)
+
+        OpenedFiles.removeLeftoverRuns(in: scratch, now: now)
+
+        #expect(!fileManager.fileExists(atPath: crashed.path))
+        for kept in [editedCopy, recentCopy, targetCopy] {
+            #expect(fileManager.fileExists(atPath: kept.appendingPathComponent("note.txt").path),
+                    "\(kept.deletingLastPathComponent().lastPathComponent)'s copy was deleted")
+        }
+        #expect((try? fileManager.destinationOfSymbolicLink(atPath: link.path)) != nil)
+    }
+
+    /// A run folder someone holds the lock of (a live run's, `ArchiveDocument.openedFilesParent`) is left whole
+    /// however old: the sweep locks it before it sweeps the copy folders in it, so even an old, untouched copy there
+    /// stays. With the lock gone, the run folder and its copy are swept.
+    @Test func removeLeftoverRunsLeavesALockedRunFolderWhole() throws {
+        try makeScratch()
+        defer { try? FileManager.default.removeItem(at: scratch) }
+        let fileManager = FileManager.default
+        let now = Date()
+        let old = now.addingTimeInterval(-OpenedFiles.leftoverMaxAge - 3600)
+        let runFolder = scratch.appendingPathComponent("Kernir-\(UUID().uuidString)", isDirectory: true)
+        let copy = runFolder.appendingPathComponent("Kernir-\(UUID().uuidString)", isDirectory: true)
+        try fileManager.createDirectory(at: copy, withIntermediateDirectories: true)
+        try Data("copy".utf8).write(to: copy.appendingPathComponent("note.txt"))
+        try ageCopyFolder(copy, to: old)
+        try fileManager.setAttributes([.creationDate: old.addingTimeInterval(-3600), .modificationDate: old],
+                                      ofItemAtPath: runFolder.path)
+
+        do {  // The lock goes with this scope.
+            let lock = try #require(OpenedFolderLock(runFolder))
+            withExtendedLifetime(lock) {
+                OpenedFiles.removeLeftoverRuns(in: scratch, now: now)
+                #expect(fileManager.fileExists(atPath: copy.appendingPathComponent("note.txt").path))
+            }
+        }
+
+        OpenedFiles.removeLeftoverRuns(in: scratch, now: now)
+
+        #expect(!fileManager.fileExists(atPath: runFolder.path))
     }
 }

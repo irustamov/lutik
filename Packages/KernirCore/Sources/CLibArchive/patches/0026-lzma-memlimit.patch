@@ -1,0 +1,208 @@
+Kernir patch 0026: cap liblzma decoder memory in every reader that uses liblzma (process-wide limit, default 257 MiB)
+
+Upstream: libarchive 3.8.10, libarchive/archive_read_private.h, archive_read_support_filter_xz.c (xz, lzma, lzip),
+archive_read_support_format_7zip.c (LZMA1/LZMA2 coders), archive_read_support_format_zip.c (zipx xz and lzma methods),
+archive_read_support_format_xar.c (xz and lzma encodings). Applies on top of 0001-0025. Needs the local files
+include/kernir_memlimit.h and libarchive/kernir_memlimit.c (see VERSION).
+
+An LZMA decoder allocates the dictionary its input declares. Upstream passed liblzma a memory limit of UINT64_MAX (xz
+and lzma filters, xar, zipx xz), used lzma_raw_decoder, which takes no limit (lzip filter: up to 512 MiB; 7zip LZMA1
+and LZMA2 coders: up to 4 GiB), or 576 MiB (zipx lzma). A few-KB .xz, .lz, .7z, .zipx or .xar declaring a 1.5 GiB
+dictionary therefore had liblzma allocate 1.5 GiB on the first decode, which the iOS app or the Quick Look extension
+does not survive (jetsam).
+
+All of them now run under kernir_lzma_memlimit_get() (include/kernir_memlimit.h), a process-wide limit read with a
+relaxed atomic load when each decoder is set up: 257 MiB by default (a 256 MiB dictionary plus the decoder state;
+xz -9 needs about 65 MiB, 7-Zip's ultra preset 64 MiB), which Kernir keeps for the iOS app and the app extensions
+and raises once per process for the macOS app (a quarter of the RAM, at most 1600 MiB) with kernir_lzma_memlimit_set.
+The xz/lzma filters, xar and zipx pass it to lzma_stream_decoder / lzma_alone_decoder; before lzma_raw_decoder, the
+lzip filter and the 7zip reader compare lzma_raw_decoder_memusage(filters) with it, and treat UINT64_MAX (options
+liblzma cannot decode) as LZMA_OPTIONS_ERROR rather than a memory refusal. Over the limit the read fails with
+ARCHIVE_ERRNO_FILE_FORMAT and one message, KERNIR_LZMA_MEMLIMIT_MESSAGE ("LZMA dictionary exceeds Kernir memory
+limit"; upstream had "Lzma library error: Out of memory" with ENOMEM, "lzma stream requires too much memory", or a
+numbered "decompression failed"), which Kernir reports as a damaged archive (also under 7zAES, never as a wrong
+password). Archives within the limit read as before.
+
+Apply from Sources/CLibArchive: patch -p1 < patches/0026-lzma-memlimit.patch
+
+--- a/libarchive/archive_read_private.h
++++ b/libarchive/archive_read_private.h
+@@ -278,4 +278,14 @@ const char * __archive_read_next_passphrase(struct archive_read *a);
+ uint64_t __archive_read_kernir_names_allowance(struct archive_read *,
+     uint64_t entries);
+ 
++/*
++ * Kernir patch 0026: every liblzma decoder the readers set up (xz and lzip
++ * filters, 7zip LZMA1/LZMA2, zipx xz and lzma, xar xz and lzma) runs under
++ * kernir_lzma_memlimit_get() (upstream: UINT64_MAX, or lzma_raw_decoder with no
++ * limit), so a small file declaring a huge dictionary cannot make liblzma
++ * allocate it. Over it: ARCHIVE_ERRNO_FILE_FORMAT and
++ * KERNIR_LZMA_MEMLIMIT_MESSAGE.
++ */
++#include "kernir_memlimit.h"
++
+ #endif
+--- a/libarchive/archive_read_support_filter_xz.c
++++ b/libarchive/archive_read_support_filter_xz.c
+@@ -65,8 +65,8 @@ struct xz {
+ };
+ 
+ #if LZMA_VERSION_MAJOR >= 5
+-/* Effectively disable the limiter. */
+-#define LZMA_MEMLIMIT	UINT64_MAX
++/* Kernir patch 0026: limited (upstream: UINT64_MAX). */
++#define LZMA_MEMLIMIT	kernir_lzma_memlimit_get()
+ #else
+ /* NOTE: This needs to check memory size which running system has. */
+ #define LZMA_MEMLIMIT	(1U << 30)
+@@ -422,8 +422,9 @@ set_error(struct archive_read_filter *f, int ret)
+ 		    "Lzma library error: Cannot allocate memory");
+ 		break;
+ 	case LZMA_MEMLIMIT_ERROR:
+-		archive_set_error(&f->archive->archive, ENOMEM,
+-		    "Lzma library error: Out of memory");
++		/* Kernir patch 0026 */
++		archive_set_error(&f->archive->archive,
++		    ARCHIVE_ERRNO_FILE_FORMAT, KERNIR_LZMA_MEMLIMIT_MESSAGE);
+ 		break;
+ 	case LZMA_FORMAT_ERROR:
+ 		archive_set_error(&f->archive->archive,
+@@ -533,6 +534,7 @@ lzip_init(struct archive_read_filter *f)
+ 	lzma_filter filters[2];
+ 	unsigned char props[5];
+ 	uint32_t dicsize;
++	uint64_t memusage; /* Kernir patch 0026 */
+ 	int log2dic, ret;
+ 
+ 	h = __archive_read_filter_ahead(f->upstream, 6, NULL);
+@@ -570,6 +572,15 @@ lzip_init(struct archive_read_filter *f)
+ 		set_error(f, ret);
+ 		return (ARCHIVE_FATAL);
+ 	}
++	/* Kernir patch 0026: lzma_raw_decoder takes no memory limit.
++	 * UINT64_MAX: options liblzma cannot decode. */
++	memusage = lzma_raw_decoder_memusage(filters);
++	if (memusage == UINT64_MAX || memusage > kernir_lzma_memlimit_get()) {
++		free(filters[0].options);
++		set_error(f, memusage == UINT64_MAX ?
++		    LZMA_OPTIONS_ERROR : LZMA_MEMLIMIT_ERROR);
++		return (ARCHIVE_FATAL);
++	}
+ 	ret = lzma_raw_decoder(&(xz->stream), filters);
+ 	free(filters[0].options);
+ 	if (ret != LZMA_OK) {
+--- a/libarchive/archive_read_support_format_7zip.c
++++ b/libarchive/archive_read_support_format_7zip.c
+@@ -1375,8 +1375,9 @@ set_error(struct archive_read *a, int ret)
+ 		    "Lzma library error: Cannot allocate memory");
+ 		break;
+ 	case LZMA_MEMLIMIT_ERROR:
+-		archive_set_error(&a->archive, ENOMEM,
+-		    "Lzma library error: Out of memory");
++		/* Kernir patch 0026 */
++		archive_set_error(&a->archive, ARCHIVE_ERRNO_FILE_FORMAT,
++		    KERNIR_LZMA_MEMLIMIT_MESSAGE);
+ 		break;
+ 	case LZMA_FORMAT_ERROR:
+ 		archive_set_error(&a->archive,
+@@ -1542,6 +1543,7 @@ init_decompression(struct archive_read *a, struct _7zip *zip,
+ 	{
+ 		lzma_options_delta delta_opt;
+ 		lzma_filter filters[LZMA_FILTERS_MAX], *ff;
++		uint64_t memusage; /* Kernir patch 0026 */
+ 		int fi = 0;
+ 
+ 		if (zip->lzstream_valid) {
+@@ -1671,6 +1673,16 @@ init_decompression(struct archive_read *a, struct _7zip *zip,
+ 
+ 		filters[fi].id = LZMA_VLI_UNKNOWN;
+ 		filters[fi].options = NULL;
++		/* Kernir patch 0026: lzma_raw_decoder takes no memory
++		 * limit. UINT64_MAX: options liblzma cannot decode. */
++		memusage = lzma_raw_decoder_memusage(filters);
++		if (memusage == UINT64_MAX ||
++		    memusage > kernir_lzma_memlimit_get()) {
++			free(ff->options);
++			set_error(a, memusage == UINT64_MAX ?
++			    LZMA_OPTIONS_ERROR : LZMA_MEMLIMIT_ERROR);
++			return (ARCHIVE_FAILED);
++		}
+ 		r = lzma_raw_decoder(&(zip->lzstream), filters);
+ 		free(ff->options);
+ 		if (r != LZMA_OK) {
+--- a/libarchive/archive_read_support_format_xar.c
++++ b/libarchive/archive_read_support_format_xar.c
+@@ -1609,8 +1609,8 @@ decompression_init(struct archive_read *a, enum enctype encoding)
+ #endif
+ #if defined(HAVE_LZMA_H) && defined(HAVE_LIBLZMA)
+ #if LZMA_VERSION_MAJOR >= 5
+-/* Effectively disable the limiter. */
+-#define LZMA_MEMLIMIT   UINT64_MAX
++/* Kernir patch 0026: limited (upstream: UINT64_MAX). */
++#define LZMA_MEMLIMIT   kernir_lzma_memlimit_get()
+ #else
+ /* NOTE: This needs to check memory size which running system has. */
+ #define LZMA_MEMLIMIT   (1U << 30)
+@@ -1784,6 +1784,11 @@ decompress(struct archive_read *a, const void **buff, size_t *outbytes,
+ 			/* FALLTHROUGH */
+ 		case LZMA_OK: /* Decompressor made some progress. */
+ 			break;
++		case LZMA_MEMLIMIT_ERROR: /* Kernir patch 0026 */
++			archive_set_error(&(a->archive),
++			    ARCHIVE_ERRNO_FILE_FORMAT,
++			    KERNIR_LZMA_MEMLIMIT_MESSAGE);
++			return (ARCHIVE_FATAL);
+ 		default:
+ 			archive_set_error(&(a->archive),
+ 			    ARCHIVE_ERRNO_MISC,
+--- a/libarchive/archive_read_support_format_zip.c
++++ b/libarchive/archive_read_support_format_zip.c
+@@ -2092,7 +2092,9 @@ zipx_xz_init(struct archive_read *a, struct zip *zip)
+ 	}
+ 
+ 	memset(&zip->zipx_lzma_stream, 0, sizeof(zip->zipx_lzma_stream));
+-	r = lzma_stream_decoder(&zip->zipx_lzma_stream, UINT64_MAX, 0);
++	/* Kernir patch 0026: limited (upstream: UINT64_MAX). */
++	r = lzma_stream_decoder(&zip->zipx_lzma_stream, kernir_lzma_memlimit_get(),
++	    0);
+ 	if (r != LZMA_OK) {
+ 		archive_set_error(&(a->archive), ARCHIVE_ERRNO_MISC,
+ 		    "xz initialization failed (%d)",
+@@ -2144,7 +2146,9 @@ zipx_lzma_alone_init(struct archive_read *a, struct zip *zip)
+ 	 * "lzma alone" decoder from XZ Utils. */
+ 
+ 	memset(&zip->zipx_lzma_stream, 0, sizeof(zip->zipx_lzma_stream));
+-	r = lzma_alone_decoder(&zip->zipx_lzma_stream, 576 * ((uint64_t)1 << 20));
++	/* Kernir patch 0026: limited (upstream: 576 MiB). */
++	r = lzma_alone_decoder(&zip->zipx_lzma_stream,
++	    kernir_lzma_memlimit_get());
+ 	if (r != LZMA_OK) {
+ 		archive_set_error(&(a->archive), ARCHIVE_ERRNO_MISC,
+ 		    "lzma initialization failed (%d)", r);
+@@ -2263,9 +2267,10 @@ zipx_lzma_alone_init(struct archive_read *a, struct zip *zip)
+ 	 * output bytes yet. */
+ 	r = lzma_code(&zip->zipx_lzma_stream, LZMA_RUN);
+ 	if (r != LZMA_OK) {
+-		if (r == LZMA_MEMLIMIT_ERROR)
+-			archive_set_error(&a->archive, ENOMEM,
+-			    "lzma stream requires too much memory");
++		if (r == LZMA_MEMLIMIT_ERROR) /* Kernir patch 0026 */
++			archive_set_error(&a->archive,
++			    ARCHIVE_ERRNO_FILE_FORMAT,
++			    KERNIR_LZMA_MEMLIMIT_MESSAGE);
+ 		else
+ 			archive_set_error(&a->archive, ARCHIVE_ERRNO_PROGRAMMER,
+ 			    "lzma stream initialization error");
+@@ -2336,6 +2341,12 @@ zip_read_data_zipx_xz(struct archive_read *a, const void **buff,
+ 		case LZMA_OK:
+ 			break;
+ 
++		case LZMA_MEMLIMIT_ERROR: /* Kernir patch 0026 */
++			archive_set_error(&a->archive,
++			    ARCHIVE_ERRNO_FILE_FORMAT,
++			    KERNIR_LZMA_MEMLIMIT_MESSAGE);
++			return (ARCHIVE_FATAL);
++
+ 		default:
+ 			archive_set_error(&a->archive, ARCHIVE_ERRNO_MISC,
+ 			    "xz unknown error (%d)", (int) lz_ret);

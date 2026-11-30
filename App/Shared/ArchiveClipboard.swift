@@ -28,11 +28,17 @@ struct ArchiveClipboard: Equatable, Sendable {
     var operation: Operation
     /// Visible paths, ancestor wins (as `MovePlanning.roots`), order kept.
     var paths: [String]
+    /// A Copy's file names as exported, in the order of the copies on the pasteboard (the export drops
+    /// symlinks, hidden metadata and folder twins, so these are not `paths`' last components). iOS's paste
+    /// control hands over files without names: Paste names them from these. Empty for a Cut, for a Mac Copy
+    /// and for an older item.
+    var names: [String] = []
 
-    init(source: UUID, operation: Operation, paths: [String]) {
+    init(source: UUID, operation: Operation, paths: [String], names: [String] = []) {
         self.source = source
         self.operation = operation
         self.paths = MovePlanning.topLevel(paths)
+        self.names = names
     }
 
     /// What `encoded()` writes: the fields with a version, so a later format reads as nothing.
@@ -41,13 +47,15 @@ struct ArchiveClipboard: Equatable, Sendable {
         var source: UUID
         var operation: Operation
         var paths: [String]
+        var names: [String]?
     }
 
     /// A binary property list carrying a version field.
     func encoded() -> Data {
         let encoder = PropertyListEncoder()
         encoder.outputFormat = .binary
-        let payload = Payload(version: Self.version, source: source, operation: operation, paths: paths)
+        let payload = Payload(version: Self.version, source: source, operation: operation, paths: paths,
+                              names: names.isEmpty ? nil : names)
         // Only UUIDs, strings and an integer: encoding can't fail.
         return (try? encoder.encode(payload)) ?? Data()
     }
@@ -56,7 +64,8 @@ struct ArchiveClipboard: Equatable, Sendable {
     static func decoded(_ data: Data) -> ArchiveClipboard? {
         guard let payload = try? PropertyListDecoder().decode(Payload.self, from: data),
               payload.version == version else { return nil }
-        return ArchiveClipboard(source: payload.source, operation: payload.operation, paths: payload.paths)
+        return ArchiveClipboard(source: payload.source, operation: payload.operation, paths: payload.paths,
+                                names: payload.names ?? [])
     }
 
     /// Copy's file side: extracts `paths` into a fresh `<temporary>/Kernir-Clipboard-<process>/<UUID>/`

@@ -118,7 +118,7 @@ enum ArchiveDragOut {
                 // cancel: it is in place already.
                 let sources = model.quarantineSources
                 await Task.detached(priority: .userInitiated) {
-                    QuarantinePropagation.propagate(from: sources, to: [target])
+                    _ = QuarantinePropagation.propagate(from: sources, to: [target])
                 }.value
             }
             return target

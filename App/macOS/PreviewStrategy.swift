@@ -1,7 +1,7 @@
 import Foundation
 import UniformTypeIdentifiers
 
-/// How the Quick Look panel shows one file extracted from an archive .
+/// How the Quick Look panel shows one file extracted from an archive.
 ///
 /// Some Quick Look previews are HTML that the panel renders in a WebKit view inside Lutik's own
 /// process: Office.qlgenerator (Word, Excel, PowerPoint, CSV), iWork.qlgenerator and

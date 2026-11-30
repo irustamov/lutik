@@ -9,6 +9,10 @@ final class AppDelegate: UIResponder, UIApplicationDelegate {
         // Copy's export folders of earlier runs: this run holds none yet. Off the main thread;
         // no Copy starts until it ends (`ScreenState.exportRemoval`).
         ScreenState.sweepClipboardExportsAtLaunch()
+        // Nested archives' copies a crash left behind (#6): only those older than this launch, so a
+        // nested archive opened meanwhile keeps its copy. Off main.
+        let launch = Date()
+        Task.detached(priority: .utility) { NestedArchiveCopy.sweep(createdBefore: launch) }
         WelcomeSheet.applyDebugReset()
 
         // A new install's Documents is empty, and iOS hides an empty app folder from Files.

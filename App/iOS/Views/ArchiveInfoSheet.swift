@@ -7,6 +7,13 @@ import UIKit
 /// swipe down ends it (`ScreenState.closeInfo`). The comment is read-only while a save writes the archive.
 struct ArchiveInfoSheet: View {
     let state: ScreenState
+    /// Owned here, not by its row: a lazy list drops the state of rows scrolled out of sight, mid-hash. Made once
+    /// when the sheet appears, not in `init`, which runs on every update of the presenting view.
+    @State private var checksum: ArchiveChecksumModel?
+
+    init(state: ScreenState) {
+        self.state = state
+    }
 
     var body: some View {
         NavigationStack {
@@ -15,6 +22,11 @@ struct ArchiveInfoSheet: View {
                     Section {
                         ForEach(model.infoSummary.rows, id: \.label) { row in
                             LabeledContent(row.label, value: row.value)
+                        }
+                        if let checksum {
+                            ChecksumRow(checksum: checksum, url: state.document.fileURL, documentID: ObjectIdentifier(model),
+                                        generation: model.snapshotGeneration &+ state.fileURLChanges, isSaving: state.isSaving,
+                                        hasPendingChanges: model.hasChanges)
                         }
                     }
                     if state.showsComment {
@@ -47,6 +59,12 @@ struct ArchiveInfoSheet: View {
             }
         }
         .presentationDetents([.medium, .large])
+        .onAppear { if checksum == nil { checksum = .coordinated(url: state.document.fileURL) } }
+        .onChange(of: state.isSaving) { if state.isSaving { checksum?.cancel() } }
+        .onDisappear { checksum?.cancel() }
+        // A suspended app would hold the hash's file coordination, and other apps' writes to the file wait on it.
+        // This window's scene delegate counts its going to the background (`ScreenState.backgroundings`).
+        .onChange(of: state.backgroundings) { checksum?.cancel() }
     }
 }
 

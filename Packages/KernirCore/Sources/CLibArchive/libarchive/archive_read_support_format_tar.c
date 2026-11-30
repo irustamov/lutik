@@ -1332,15 +1332,13 @@ read_body_to_string(struct archive_read *a, struct tar *tar,
 		return (ARCHIVE_FATAL);
 	}
 	if (size > (int64_t)pathname_limit) {
+		/* Kernir: fail without reading the declared body (up to
+		 * entry_limit bytes, through any filter) */
 		archive_string_empty(as);
-		int64_t to_consume = ((size + 511) & ~511);
-		if (to_consume != __archive_read_consume(a, to_consume)) {
-			return (ARCHIVE_FATAL);
-		}
-		archive_set_error(&a->archive, EINVAL,
+		archive_set_error(&a->archive, ARCHIVE_ERRNO_FILE_FORMAT,
 		    "Special header too large: %lld > 1MiB",
 		    (long long)size);
-		return (ARCHIVE_WARN);
+		return (ARCHIVE_FATAL);
 	}
 	r = read_bytes_to_string(a, as, size, unconsumed);
 	*unconsumed += 0x1ff & (-size);
@@ -2026,14 +2024,11 @@ header_pax_records(struct archive_read *a, struct tar *tar,
 
 	ext_padding = 0x1ff & (-ext_size);
 	if (ext_size > ext_size_limit) {
-		/* Consume the pax extension body and return an error */
-		if (ext_size + ext_padding != __archive_read_consume(a, ext_size + ext_padding)) {
-			return (ARCHIVE_FATAL);
-		}
-		archive_set_error(&a->archive, EINVAL,
-		    "Ignoring oversized pax extensions: %lld > %lld",
+		/* Kernir: fail without reading the declared body */
+		archive_set_error(&a->archive, ARCHIVE_ERRNO_FILE_FORMAT,
+		    "pax extended header too large: %lld > %lld",
 		    (long long)ext_size, (long long)ext_size_limit);
-		return (ARCHIVE_WARN);
+		return (ARCHIVE_FATAL);
 	}
 	if (tar_flush_unconsumed(a, unconsumed) != ARCHIVE_OK) {
 		return (ARCHIVE_FATAL);

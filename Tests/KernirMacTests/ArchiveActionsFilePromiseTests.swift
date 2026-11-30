@@ -311,6 +311,37 @@ struct ArchiveActionsFilePromiseTests {
         }
     }
 
+    /// A drop while a nested archive's open waits out its "Opening…" sheet's delay (`isAwaitingProgress`, no sheet
+    /// yet) waits too: its own sheet would take that one's place, and the open would run with no Cancel.
+    @Test func aDropWaitsWhileAnOpenAwaitsItsSheet() async throws {
+        try await PresentedErrors.expectingNone {
+            let destination = try makeDestination()
+            defer { try? FileManager.default.removeItem(at: destination) }
+            let probe = HeldProbe()
+            let (released, release) = AsyncStream.makeStream(of: Void.self)
+            let document = try makeDocument(reader: HeldReader(entries: entries, probe: probe, release: released))
+            let actions = ArchiveActions(document: document)
+            document.state.isAwaitingProgress = true
+            let provider = try #require(actions.filePromise(for: "src"))
+            let completions = Completions()
+
+            try writePromise(provider, named: "src", to: destination, completions: completions)
+            try await Task.sleep(for: .milliseconds(400))
+
+            #expect(probe.started == 0)
+            #expect(completions.all.isEmpty)
+            #expect(document.state.progress == nil)
+
+            document.state.isAwaitingProgress = false
+            release.yield()
+            await settle { !completions.all.isEmpty }
+
+            #expect(probe.started == 1)
+            #expect(completions.all.count == 1)
+            #expect(document.state.progress == nil)
+        }
+    }
+
     /// Two drops queue: while the first extraction runs the second does not begin; once released both
     /// finish and neither is dropped. Queue order only: the sheet and alert gaps are the window tests below.
     @Test func twoDropsRunOneAfterTheOther() async throws {

@@ -355,7 +355,7 @@ struct SplitVolumeCorpusTests {
 
     /// The sweep's ZIP and 7z rows (encrypted ones with their own encryption and password), split in their own
     /// format below the minimum (`sweepSizes`): the same shape, manifest and byte-split checks, and exactly
-    /// ceil(size / volume) volumes; the external tools run on the first size only. An archive under 100 B is
+    /// ceil(bytes written / volume) volumes; the external tools run on the first size only. An archive under 100 B is
     /// written at its own size and must come out as one plain file.
     @Test(arguments: sweepRows)
     func everyRowSplitsBelowTheMinimum(_ fixture: Fixture) async throws {
@@ -367,14 +367,19 @@ struct SplitVolumeCorpusTests {
             let options = Self.options(source, fixture, to: format, volumeSize: nil)
             let single = try await Self.single(source, fixture, to: format, options: options, in: scratch)
             let total = try WriterTests.size(single)
-            let sizes = Self.sweepSizes(total: total, both: Self.bothSizeRows.contains(fixture.file))
+            // A 7z AES write is one AES block longer or shorter now and then (`sevenZipAESDrift`), so its count is
+            // checked against the bytes each write made; every other row writes the same size every time.
+            let drift = Self.sevenZipAESDrift(format: format, options: options)
+            let sizes = Self.sweepSizes(total: total, both: Self.bothSizeRows.contains(fixture.file), slack: drift)
             for (index, size) in sizes.enumerated() {
                 let folder = try scratch.subdirectory("out-\(size)")
                 let urls = try Self.splitBelowMinimum(source, to: format, options: options, into: folder,
                                                       volumeSize: size)
-                let label = "\(fixture.file) @ \(size) B of \(total) B"
-                #expect(urls.count == Int((total + size - 1) / size), "\(label): \(urls.count) volume(s)")
-                if total >= 100 && size == (total + 2) / 3 { #expect(urls.count == 3, "\(label)") }
+                let made = try urls.reduce(Int64(0)) { $0 + (try WriterTests.size($1)) }
+                let label = "\(fixture.file) @ \(size) B of \(made) B (single \(total) B)"
+                #expect(abs(made - total) <= drift && (made - total) % 16 == 0, "\(label): size drift")
+                #expect(urls.count == Int((made + size - 1) / size), "\(label): \(urls.count) volume(s)")
+                if total >= 100 && size == (total + drift + 2) / 3 { #expect(urls.count == 3, "\(label)") }
                 try await Self.checkSet(urls, in: folder, fixture, format: format, options: options, volumeSize: size,
                                         single: single, tools: index == 0, scratch: scratch)
             }
@@ -384,13 +389,26 @@ struct SplitVolumeCorpusTests {
     /// The whole size for an archive under 100 B; three volumes up to 8 KB and over 256 KB (the two rows that big
     /// split at 1 MB in `largeRowSplitsAtOneMegabyte`; at 4 KB they made 400-volume sets); in between ~4 KB
     /// volumes of 4 099 B (boundaries all through data and headers, a ZIP's end record across the last one
-    /// included), and with `both` three volumes as well.
-    static func sweepSizes(total: Int64, both: Bool) -> [Int64] {
+    /// included), and with `both` three volumes as well. `slack` (`sevenZipAESDrift`) widens the three-volume
+    /// size so a write up to `slack` bytes longer or shorter than `total` still makes exactly three.
+    static func sweepSizes(total: Int64, both: Bool, slack: Int64 = 0) -> [Int64] {
         guard total >= 100 else { return [total] }
-        let three = (total + 2) / 3
+        let three = (total + slack + 2) / 3
         guard total > 8_192, total <= 256_000 else { return [three] }
         let small: Int64 = 4_099
         return both ? [small, three] : [small]
+    }
+
+    /// How far (bytes) one write of a row may be from another: one 16 B AES block for a 7z AES write, 0 for the
+    /// rest. Each 7z AES write draws a fresh random IV per folder (CLibArchive patch 0005); the data folder's IV
+    /// is a coder property in the header, and the header is LZMA-compressed before it is encrypted and padded to
+    /// whole AES blocks, so 16 random bytes move its compressed size by a few bytes and, across a block edge, the
+    /// archive by 16 B. 7z/aes-solid.7z (1 500 writes on a test Mac): the header compresses to 270-273 B, 273 B in 9
+    /// writes pads to 288 B instead of 272 B, and the archive is 41 098 B, not 41 082 B; split at the old
+    /// (41 082 + 2) / 3 = 13 694 B it made 4 volumes in 6 of 600 splits. ZIP AES and ZipCrypto store their random
+    /// salt or header at a fixed size.
+    static func sevenZipAESDrift(format: ArchiveFormat, options: ArchiveWriteOptions) -> Int64 {
+        format == .sevenZip && options.encryption != .none ? 16 : 0
     }
 
     // MARK: - ZIP end record across the last boundary

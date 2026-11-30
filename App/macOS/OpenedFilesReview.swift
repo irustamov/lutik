@@ -12,15 +12,26 @@ extension ArchiveDocument {
     /// Asks about every changed copy and new item, one sheet each, and saves the archive if any
     /// went in. `done(false)` cancels the close: Show in Finder, or a save that failed or was
     /// cancelled. Without a model (locked, or not reopened after a save) an item can only be shown
-    /// or let go.
+    /// or let go. A copy whose change a read-only archive holds for Save As (`ArchiveModel.heldUpdates`)
+    /// offers Save As…: the review asks again after it, so the close goes on only once the held change
+    /// was written; a cancelled or failed Save As cancels the close.
     func reviewOpenedFiles(then done: @escaping @MainActor (Bool) -> Void) {
-        guard let window = windowControllers.first?.window else { return done(true) }
+        let question = openedFileQuestion
+        let window = windowControllers.first?.window
+        if question == nil, window == nil { return done(true) }
         let review = OpenedFilesReview(openedFiles: openedFiles, model: model) { file, canUpdate, isNew, nameTaken, answer in
+            let held = !canUpdate && !isNew && self.model?.hasHeldUpdate(of: file.url) == true
+            if let question {
+                return question(file, Self.openedFileAnswers(canUpdate: canUpdate, isNew: isNew, nameTaken: nameTaken,
+                                                             held: held), answer)
+            }
+            guard let window else { return answer(.showInFinder) }
             let alert = Self.openedFileChangedAlert(name: file.url.lastPathComponent, canUpdate: canUpdate,
-                                                    isNew: isNew, nameTaken: nameTaken)
+                                                    isNew: isNew, nameTaken: nameTaken, held: held)
             window.whenNoSheetAttached {
                 alert.beginSheetModal(for: window) { response in
-                    answer(Self.answer(to: response, canUpdate: canUpdate, isNew: isNew, nameTaken: nameTaken))
+                    answer(Self.answer(to: response, canUpdate: canUpdate, isNew: isNew, nameTaken: nameTaken,
+                                       held: held))
                 }
             }
         }
@@ -33,8 +44,26 @@ extension ArchiveDocument {
             case .showInFinder(let url):
                 NSWorkspace.shared.activateFileViewerSelecting([url])
                 done(false)
+            case .saveAs:
+                self.saveAsAfterReview { saved in
+                    guard saved, !self.isClosed else { return done(false) }
+                    // Again: a Save As that wrote the held change leaves nothing to ask about that copy.
+                    self.reviewOpenedFiles(then: done)
+                }
             }
         }
+    }
+
+    /// The Save As panel (`reviewSaveAs` in tests), once the review's sheet has gone; `done(true)` when it saved.
+    private func saveAsAfterReview(then done: @escaping @MainActor (Bool) -> Void) {
+        if let saveAs = reviewSaveAs { return saveAs(done) }
+        let run: @MainActor () -> Void = {
+            let box = Unmanaged.passRetained(ReviewCompletion(done)).toOpaque()
+            self.runModalSavePanel(for: .saveAsOperation, delegate: self,
+                                   didSave: #selector(self.reviewSave(_:didSave:contextInfo:)), contextInfo: box)
+        }
+        guard let window = windowControllers.first?.window else { return run() }
+        window.whenNoSheetAttached(run)
     }
 
     /// A plain save (the Save panel for an untitled archive); the close goes on only if it worked.
@@ -56,11 +85,18 @@ extension ArchiveDocument {
     /// for a new item Show in Finder unless that is already Return. `nameTaken`: updating would
     /// replace a different archive item named X (`ArchiveModel.wouldReplace(_:)`), so Update
     /// becomes [Keep Both] (Return) and [Replace], as when extracting onto an existing name.
+    /// `held`: a read-only archive holds X's change for Save As (`ArchiveModel.heldUpdates`), so the
+    /// alert offers [Save As…] (Return), which writes it into a ZIP or 7z copy, before [Don't Update]
+    /// and [Show in Finder].
     static func openedFileChangedAlert(name: String, canUpdate: Bool, isNew: Bool = false,
-                                       nameTaken: Bool = false) -> NSAlert {
+                                       nameTaken: Bool = false, held: Bool = false) -> NSAlert {
         let alert = NSAlert()
         alert.alertStyle = .warning
         switch (canUpdate, isNew) {
+        case (false, false) where held:
+            alert.messageText = String(localized: "“\(name)” was changed in another app, but this archive can't be updated.")
+            alert.informativeText = String(localized: "To keep your changes, save a copy of the archive as ZIP or 7z. The file is deleted when the archive closes.",
+                comment: "Alert text under “… but this archive can't be updated.” in the close review, for a file opened from a read-only archive (RAR, ISO…) and changed in another app: Save As… writes the change into a ZIP or 7z copy; the file itself is in a temporary folder.")
         case (true, true) where nameTaken:
             alert.messageText = String(localized: "“\(name)” was saved in the folder of a file opened from this archive, and the archive already has an item with that name.")
             alert.informativeText = String(localized: "Keep Both adds it under a new name. Unless you update the archive with it or move it, it's deleted when the archive closes.")
@@ -79,10 +115,14 @@ extension ArchiveDocument {
             alert.messageText = String(localized: "“\(name)” was saved in the folder of a file opened from this archive, but this archive can't be updated.")
             alert.informativeText = String(localized: "Show it in Finder to keep it. Unless you move it, it's deleted when the archive closes.")
         }
-        let answers = openedFileAnswers(canUpdate: canUpdate, isNew: isNew, nameTaken: nameTaken)
+        let answers = openedFileAnswers(canUpdate: canUpdate, isNew: isNew, nameTaken: nameTaken, held: held)
         for answer in answers {
             let button: NSButton
             switch answer {
+            case .saveAs:
+                button = alert.addButton(withTitle: String(localized: "Save As…",
+                    comment: "File menu command (⇧⌘S) that saves the archive under a new name or format."))
+                button.setAccessibilityIdentifier("openedFileChanged.saveAs")
             case .update:
                 button = alert.addButton(withTitle: String(localized: "Update",
                     comment: "Update (a verb): button of the alert about a file opened from the archive and changed in another app; puts the changed file into the archive."))
@@ -114,10 +154,11 @@ extension ArchiveDocument {
         return alert
     }
 
-    /// The answers `openedFileChangedAlert(name:canUpdate:isNew:nameTaken:)` offers, in button order.
-    static func openedFileAnswers(canUpdate: Bool, isNew: Bool,
-                                  nameTaken: Bool = false) -> [OpenedFilesReview.Answer] {
+    /// The answers `openedFileChangedAlert(name:canUpdate:isNew:nameTaken:held:)` offers, in button order.
+    static func openedFileAnswers(canUpdate: Bool, isNew: Bool, nameTaken: Bool = false,
+                                  held: Bool = false) -> [OpenedFilesReview.Answer] {
         switch (canUpdate, isNew) {
+        case (false, false) where held: [.saveAs, .dontUpdate, .showInFinder]
         case (true, false) where nameTaken: [.keepBoth, .replace, .dontUpdate, .showInFinder]
         case (true, true) where nameTaken: [.keepBoth, .replace, .showInFinder, .delete]
         case (true, false): [.update, .dontUpdate, .showInFinder]
@@ -127,11 +168,11 @@ extension ArchiveDocument {
         }
     }
 
-    /// Maps the button pressed in `openedFileChangedAlert(name:canUpdate:isNew:nameTaken:)` to the
+    /// Maps the button pressed in `openedFileChangedAlert(name:canUpdate:isNew:nameTaken:held:)` to the
     /// answer. Any other response (a sheet ended from outside) is Show in Finder, which loses nothing.
-    static func answer(to response: NSApplication.ModalResponse, canUpdate: Bool,
-                       isNew: Bool = false, nameTaken: Bool = false) -> OpenedFilesReview.Answer {
-        let answers = openedFileAnswers(canUpdate: canUpdate, isNew: isNew, nameTaken: nameTaken)
+    static func answer(to response: NSApplication.ModalResponse, canUpdate: Bool, isNew: Bool = false,
+                       nameTaken: Bool = false, held: Bool = false) -> OpenedFilesReview.Answer {
+        let answers = openedFileAnswers(canUpdate: canUpdate, isNew: isNew, nameTaken: nameTaken, held: held)
         let index = response.rawValue - NSApplication.ModalResponse.alertFirstButtonReturn.rawValue
         return answers.indices.contains(index) ? answers[index] : .showInFinder
     }
@@ -156,15 +197,16 @@ private final class ReviewCompletion {
 /// item `OpenedFiles.changed()` reports, then `changed()` again for what changed while a sheet
 /// was up, until it reports nothing. Every answer ends the item's question: Update (or Keep Both
 /// or Replace, for an item named like a different archive item) puts it in, Don't Update and
-/// Delete mark it seen, and Show in Finder ends the review. An Update that doesn't go in asks
-/// about the same item again as an archive Lutik can't write, which offers no Update, so the
-/// user always hears about it. An item is asked about again only if it changes
-/// again.
+/// Delete mark it seen (Don't Update also lets go of a change held for Save As), Show in Finder ends
+/// the review, and so does Save As… (a change held for Save As), for the document to run it. An
+/// Update that doesn't go in asks about the same item again as an archive Lutik can't write, which
+/// offers no Update, so the user always hears about it. An item is asked about again only if it
+/// changes again.
 @MainActor
 final class OpenedFilesReview {
     /// The user's answer about one item.
     enum Answer: Equatable {
-        case update, keepBoth, replace, dontUpdate, delete, showInFinder
+        case update, keepBoth, replace, dontUpdate, delete, showInFinder, saveAs
     }
 
     enum Outcome: Equatable {
@@ -172,6 +214,9 @@ final class OpenedFilesReview {
         case finished(updated: Bool)
         /// The user chose Show in Finder for `url`: the close is cancelled.
         case showInFinder(URL)
+        /// The user chose Save As… for a change held for Save As: the document runs it, and the close
+        /// goes on only if it saved.
+        case saveAs
     }
 
     /// Shows the question about `file`, and calls `answer` with the user's answer. `nameTaken`:
@@ -219,10 +264,13 @@ final class OpenedFilesReview {
                     self.run(then: done)
                 }
             case .dontUpdate, .delete:
+                if answer == .dontUpdate { self.model?.discardHeldUpdate(of: file.url) }
                 self.openedFiles.markSeen(file)
                 self.run(then: done)
             case .showInFinder:
                 done(.showInFinder(file.url))
+            case .saveAs:
+                done(.saveAs)
             }
         }
     }

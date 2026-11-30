@@ -205,6 +205,18 @@
                 }
             }
         },
+        "Copy Report": {
+            "comment": "Button of the Test Archive result sheet: copies the whole result as text.",
+            "extractionState": "manual",
+            "localizations": {
+                "en": {
+                    "stringUnit": {
+                        "state": "translated",
+                        "value": "Copy Report"
+                    }
+                }
+            }
+        },
         "Couldn't add the folder": {
             "comment": "Alert title when adding a new folder to the archive (New Folder) fails; the reason is shown below it.",
             "extractionState": "manual",
@@ -229,6 +241,18 @@
                 }
             }
         },
+        "Couldn't test “%@”": {
+            "comment": "Alert title when Test Archive couldn't read the archive at all, or a Save's test of the original couldn't start. %@ = the archive's name.",
+            "extractionState": "manual",
+            "localizations": {
+                "en": {
+                    "stringUnit": {
+                        "state": "translated",
+                        "value": "Couldn't test “%@”"
+                    }
+                }
+            }
+        },
         "Date Modified": {
             "comment": "A choice in More > Sort By: order the list by the items' modification dates.",
             "extractionState": "manual",
@@ -249,6 +273,18 @@
                     "stringUnit": {
                         "state": "translated",
                         "value": "Descending"
+                    }
+                }
+            }
+        },
+        "Enter Password…": {
+            "comment": "Button of the Test Archive result sheet when some items need a password: asks for it, then tests the archive again.",
+            "extractionState": "manual",
+            "localizations": {
+                "en": {
+                    "stringUnit": {
+                        "state": "translated",
+                        "value": "Enter Password…"
                     }
                 }
             }
@@ -405,6 +441,42 @@
                     "stringUnit": {
                         "state": "translated",
                         "value": "Sort Order"
+                    }
+                }
+            }
+        },
+        "Test Archive": {
+            "comment": "Menu command (File menu on iPad, the archive's title menu): reads every item of the archive file to find damaged ones.",
+            "extractionState": "manual",
+            "localizations": {
+                "en": {
+                    "stringUnit": {
+                        "state": "translated",
+                        "value": "Test Archive"
+                    }
+                }
+            }
+        },
+        "Tested the saved file. Unsaved changes aren’t included.": {
+            "comment": "Test Archive result (alert or sheet): under the result when the archive has unsaved changes. The test reads the archive file on disk.",
+            "extractionState": "manual",
+            "localizations": {
+                "en": {
+                    "stringUnit": {
+                        "state": "translated",
+                        "value": "Tested the saved file. Unsaved changes aren’t included."
+                    }
+                }
+            }
+        },
+        "Testing “%@”…": {
+            "comment": "Title of the progress sheet while Test Archive reads every item. %@ = the archive's name.",
+            "extractionState": "manual",
+            "localizations": {
+                "en": {
+                    "stringUnit": {
+                        "state": "translated",
+                        "value": "Testing “%@”…"
                     }
                 }
             }
@@ -794,7 +866,7 @@
             }
         },
         "Done": {
-            "comment": "Button that closes a sheet (Info, Acknowledgements) or leaves Select mode in the archive's toolbar. Verb.",
+            "comment": "Button that closes a sheet (Info, Acknowledgements), leaves Select mode in the archive's toolbar, or closes an archive opened from inside another archive (leading bar item). Verb.",
             "extractionState": "manual",
             "localizations": {
                 "en": {
@@ -1094,13 +1166,25 @@
             }
         },
         "Open": {
-            "comment": "Confirm button of the password sheet: unlocks the archive with the typed password and opens it. Verb.",
+            "comment": "Confirm button of the password sheet: unlocks the archive with the typed password and opens it; also the context menu item that opens an archive inside the archive. Verb.",
             "extractionState": "manual",
             "localizations": {
                 "en": {
                     "stringUnit": {
                         "state": "translated",
                         "value": "Open"
+                    }
+                }
+            }
+        },
+        "Open in New Window": {
+            "comment": "Context menu item on an archive inside the open archive (iPad): opens it in a new window. Verb phrase.",
+            "extractionState": "manual",
+            "localizations": {
+                "en": {
+                    "stringUnit": {
+                        "state": "translated",
+                        "value": "Open in New Window"
                     }
                 }
             }
@@ -1537,6 +1621,18 @@
                 }
             }
         },
+        "Wait for the other task to finish, then try again.": {
+            "comment": "Test Archive result sheet, under Extract Undamaged Items…, or an alert after its folder was picked, or the “Couldn't test” alert after Test and Save: another task (a preview, a share, an extraction) is still running.",
+            "extractionState": "manual",
+            "localizations": {
+                "en": {
+                    "stringUnit": {
+                        "state": "translated",
+                        "value": "Wait for the other task to finish, then try again."
+                    }
+                }
+            }
+        },
         "“%@” contains Mac metadata": {
             "comment": "Title of the alert shown before saving an archive that contains Mac metadata (__MACOSX folders and ._ files); the buttons Keep, Remove and Cancel follow. %@ = the archive's name.",
             "extractionState": "manual",
@@ -1657,6 +1753,30 @@
                 }
             }
         },
+        "ScreenState.pastedImageName": {
+            "comment": "File name for an image pasted (Paste) from the clipboard that has no name of its own (copied in Photos or Safari). It becomes the file's name inside the archive, followed by the extension (e.g. “Image.jpeg”). Avoid “/” and “:”.",
+            "extractionState": "manual",
+            "localizations": {
+                "en": {
+                    "stringUnit": {
+                        "state": "translated",
+                        "value": "Image"
+                    }
+                }
+            }
+        },
+        "ScreenState.pastedItemName": {
+            "comment": "File name for a file pasted (Paste) from the clipboard that has no name of its own and is neither an image nor text (e.g. a PDF from another app). It becomes the file's name inside the archive, followed by the extension (e.g. “Pasted Item.pdf”). Avoid “/” and “:”.",
+            "extractionState": "manual",
+            "localizations": {
+                "en": {
+                    "stringUnit": {
+                        "state": "translated",
+                        "value": "Pasted Item"
+                    }
+                }
+            }
+        },
         "Move To": {
             "comment": "Title of the sheet that lists the archive's folders after Move…, where the folder to move the items into is picked.",
             "extractionState": "manual",
@@ -1749,6 +1869,174 @@
                                 }
                             }
                         }
+                    }
+                }
+            }
+        },
+        "Opening “%@”…": {
+            "comment": "Progress sheet title while an archive inside the open archive is extracted to open it. %@ = the inner archive's file name.",
+            "extractionState": "manual",
+            "localizations": {
+                "en": {
+                    "stringUnit": {
+                        "state": "translated",
+                        "value": "Opening “%@”…"
+                    }
+                }
+            }
+        },
+        "Do you want to save the changes made to “%@”?": {
+            "comment": "Title of the alert shown by Done (or Close, ⌘W) on an archive opened from inside another archive, when it has unsaved edits. %@ = the inner archive's file name.",
+            "extractionState": "manual",
+            "localizations": {
+                "en": {
+                    "stringUnit": {
+                        "state": "translated",
+                        "value": "Do you want to save the changes made to “%@”?"
+                    }
+                }
+            }
+        },
+        "Save…": {
+            "comment": "Button in the alert shown by Done on an archive opened from inside another archive: saves a copy of it elsewhere (asks where), then closes it. Verb.",
+            "extractionState": "manual",
+            "localizations": {
+                "en": {
+                    "stringUnit": {
+                        "state": "translated",
+                        "value": "Save…"
+                    }
+                }
+            }
+        },
+        "Don't Save": {
+            "comment": "Button in the alert shown by Done on an archive opened from inside another archive: closes it and drops the unsaved edits. Destructive.",
+            "extractionState": "manual",
+            "localizations": {
+                "en": {
+                    "stringUnit": {
+                        "state": "translated",
+                        "value": "Don't Save"
+                    }
+                }
+            }
+        },
+        "Your changes will be lost if you don't save them.": {
+            "comment": "Message of the alert shown by Done on an archive opened from inside another archive, when it has unsaved edits.",
+            "extractionState": "manual",
+            "localizations": {
+                "en": {
+                    "stringUnit": {
+                        "state": "translated",
+                        "value": "Your changes will be lost if you don't save them."
+                    }
+                }
+            }
+        },
+        "Extract Undamaged Items…": {
+            "comment": "Button of the Test Archive result sheet when some items are damaged: closes it and extracts every item the test read without errors, asking where as Extract… does.",
+            "extractionState": "manual",
+            "localizations": {
+                "en": {
+                    "stringUnit": {
+                        "state": "translated",
+                        "value": "Extract Undamaged Items…"
+                    }
+                }
+            }
+        },
+        "Test “%@” before replacing it?": {
+            "comment": "Alert before a save replaces the original archive. %@ = the archive's name.",
+            "extractionState": "manual",
+            "localizations": {
+                "en": {
+                    "stringUnit": {
+                        "state": "translated",
+                        "value": "Test “%@” before replacing it?"
+                    }
+                }
+            }
+        },
+        "Saving writes the archive again; items in a damaged original that can’t be read would be lost.": {
+            "comment": "Alert before a save replaces the original archive: why to test it first.",
+            "extractionState": "manual",
+            "localizations": {
+                "en": {
+                    "stringUnit": {
+                        "state": "translated",
+                        "value": "Saving writes the archive again; items in a damaged original that can’t be read would be lost."
+                    }
+                }
+            }
+        },
+        "Test and Save": {
+            "comment": "Alert before a save replaces the original archive: the default button. Tests the original, then saves if it has no damage.",
+            "extractionState": "manual",
+            "localizations": {
+                "en": {
+                    "stringUnit": {
+                        "state": "translated",
+                        "value": "Test and Save"
+                    }
+                }
+            }
+        },
+        "Save Without Testing": {
+            "comment": "Alert before a save replaces the original archive: saves at once.",
+            "extractionState": "manual",
+            "localizations": {
+                "en": {
+                    "stringUnit": {
+                        "state": "translated",
+                        "value": "Save Without Testing"
+                    }
+                }
+            }
+        },
+        "Always Test": {
+            "comment": "Alert before a save replaces the original archive: tests the original now and before every later save, then saves if it has no damage. Also a choice of the “Before replacing an archive” picker.",
+            "extractionState": "manual",
+            "localizations": {
+                "en": {
+                    "stringUnit": {
+                        "state": "translated",
+                        "value": "Always Test"
+                    }
+                }
+            }
+        },
+        "Before replacing an archive": {
+            "comment": "Save options sheet: label of the picker for whether a save tests the original archive before writing over it (Ask, Always Test, Never Test). Applies to every archive.",
+            "extractionState": "manual",
+            "localizations": {
+                "en": {
+                    "stringUnit": {
+                        "state": "translated",
+                        "value": "Before replacing an archive"
+                    }
+                }
+            }
+        },
+        "Ask": {
+            "comment": "Before replacing an archive: ask whether to test the original before a save replaces it.",
+            "extractionState": "manual",
+            "localizations": {
+                "en": {
+                    "stringUnit": {
+                        "state": "translated",
+                        "value": "Ask"
+                    }
+                }
+            }
+        },
+        "Never Test": {
+            "comment": "Before replacing an archive: save over the original without testing it.",
+            "extractionState": "manual",
+            "localizations": {
+                "en": {
+                    "stringUnit": {
+                        "state": "translated",
+                        "value": "Never Test"
                     }
                 }
             }

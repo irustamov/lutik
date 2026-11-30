@@ -1,7 +1,8 @@
 import SwiftUI
 
-/// The Settings window's content: the default app for each archive format (General), and help
-/// for turning off other apps' archive previews (Quick Look).
+/// The Settings window's content: the default app for each archive format (General), whether a save
+/// tests the original first, help for turning off other apps' archive previews (Quick Look) and, in the
+/// GitHub build only, Updates.
 struct SettingsView: View {
     static let quickLookSettingsURL = URL(
         string: "x-apple.systempreferences:com.apple.ExtensionsPreferences?extensionPointIdentifier=com.apple.quicklook.preview")!
@@ -11,6 +12,7 @@ struct SettingsView: View {
     var body: some View {
         Form {
             DefaultAppSection(model: defaultApp)
+            TestBeforeReplaceSection()
             Section("Quick Look") {
                 Text("If another app shows archive previews when you press Space, turn it off in Login Items & Extensions → Quick Look.")
                 Text("In Extensions, click ⓘ next to Quick Look and turn off other archive apps.")
@@ -21,6 +23,9 @@ struct SettingsView: View {
                     NSWorkspace.shared.open(Self.quickLookSettingsURL)
                 }
             }
+            #if KERNIR_UPDATES
+            UpdatesSection(updater: .shared)
+            #endif
         }
         .formStyle(.grouped)
         .frame(width: 520)
@@ -80,3 +85,48 @@ struct DefaultAppSection: View {
         }
     }
 }
+
+/// Settings: whether a save that writes over the original archive tests the original first
+/// (`ArchiveDocument.testBeforeReplacing`).
+struct TestBeforeReplaceSection: View {
+    @AppStorage(TestBeforeReplaceSettings.key) private var policy: TestBeforeReplacePolicy = .ask
+
+    var body: some View {
+        Section {
+            Picker(selection: $policy) {
+                Text("Ask", comment: "Settings > Before replacing an archive: ask whether to test the original before a save replaces it.")
+                    .tag(TestBeforeReplacePolicy.ask)
+                Text("Always Test", comment: "Settings > Before replacing an archive: always test the original before a save replaces it.")
+                    .tag(TestBeforeReplacePolicy.alwaysTest)
+                Text("Never Test", comment: "Settings > Before replacing an archive: save over the original without testing it.")
+                    .tag(TestBeforeReplacePolicy.neverTest)
+            } label: {
+                Text("Before replacing an archive",
+                     comment: "Settings: label of the picker for whether a save tests the original archive before writing over it (Ask, Always Test, Never Test).")
+            }
+        }
+    }
+}
+
+#if KERNIR_UPDATES
+/// Settings > Updates (the GitHub build only): the daily check's toggle, with the privacy line under it.
+struct UpdatesSection: View {
+    /// Says what the check sends (only the app version) and where updates come from; keep the wording.
+    static let privacyLine = String(localized: "Checks lutik.io once a day for a new version and sends only the app version. Updates download from GitHub.",
+                                    comment: "Settings > Updates: the line under the “Check for updates automatically” toggle. lutik.io is the app's website and GitHub the site the updates download from: keep both names as they are. Used only by KernirMacDirect, the GitHub build with Sparkle updates: keep this key even when a KernirMac (App Store) build marks it stale.")
+
+    @Bindable var updater: UpdaterController
+
+    var body: some View {
+        Section {
+            Toggle(isOn: $updater.automaticallyChecksForUpdates) {
+                Text("Check for updates automatically",
+                     comment: "Settings > Updates: toggle for the daily check for a new version of the app. Used only by KernirMacDirect, the GitHub build with Sparkle updates: keep this key even when a KernirMac (App Store) build marks it stale.")
+                Text(Self.privacyLine)
+            }
+        } header: {
+            Text("Updates", comment: "Settings: header of the section with the automatic update check. Used only by KernirMacDirect, the GitHub build with Sparkle updates: keep this key even when a KernirMac (App Store) build marks it stale.")
+        }
+    }
+}
+#endif

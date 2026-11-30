@@ -277,5 +277,19 @@ const char * __archive_read_next_passphrase(struct archive_read *a);
  * entries), UINT64_MAX where the product would overflow. */
 uint64_t __archive_read_kernir_names_allowance(struct archive_read *,
     uint64_t entries);
+/* Kernir patch 0028: at a format's end of archive, read and discard the rest
+ * of a filtered stream so the filters check their trailers; ARCHIVE_FATAL
+ * with the filter's message on a filter error. No-op on unfiltered input. */
+int __archive_read_kernir_drain_filters(struct archive_read *);
+
+/*
+ * Kernir patch 0026: every liblzma decoder the readers set up (xz and lzip
+ * filters, 7zip LZMA1/LZMA2, zipx xz and lzma, xar xz and lzma) runs under
+ * kernir_lzma_memlimit_get() (upstream: UINT64_MAX, or lzma_raw_decoder with no
+ * limit), so a small file declaring a huge dictionary cannot make liblzma
+ * allocate it. Over it: ARCHIVE_ERRNO_FILE_FORMAT and
+ * KERNIR_LZMA_MEMLIMIT_MESSAGE.
+ */
+#include "kernir_memlimit.h"
 
 #endif

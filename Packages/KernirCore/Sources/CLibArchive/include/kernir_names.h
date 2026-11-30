@@ -76,4 +76,10 @@ int kernir_read_get_name_limits(struct archive *a, uint64_t *max_entries, uint64
    each and to max(names_bytes, name_bytes_per_entry × the records so far) in all; the continuation-area (CE) bytes
    each record parses are held to that allowance plus the bytes of the image read so far, as a total of their own. */
 
+/* Kernir patch 0030 (patches/0030-7zip-entry-folder.patch, archive_read_support_format_7zip.c): the index of the 7z
+   folder (the unit of solid compression) holding the current header's data, from 0 in archive order. -1 when the
+   header has no data in a folder (an empty file or a directory), before the first header or after the last, and
+   when the archive is not being read as 7zip. Valid after a header read that fails too (the entry it was reading). */
+int64_t kernir_read_7zip_entry_folder(struct archive *a);
+
 #endif

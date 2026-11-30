@@ -61,7 +61,7 @@ struct RenameField: View {
                     finish(commit: true)
                 }
             }
-            .onChange(of: state.progress == nil) { _, isIdle in
+            .onChange(of: !state.isBusy) { _, isIdle in
                 guard isIdle, isWaitingForSave, !isDone else { return }
                 isWaitingForSave = false
                 isFocused = true

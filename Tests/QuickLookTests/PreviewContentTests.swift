@@ -83,10 +83,27 @@ struct PreviewContentTests {
     }
 
     /// Limits a preview hits for archives too big to list in its memory budget: the "too large" placeholder.
-    @Test(arguments: [ArchiveNestingError.Limit.entryCount, .totalPathBytes, .folderBytes, .ancestorWork])
+    @Test(arguments: [ArchiveNestingError.Limit.entryCount, .totalPathBytes, .folderBytes, .ancestorWork,
+                      .extractedBytes])
     func previewBudgetLimitsMapToTooLarge(limit: ArchiveNestingError.Limit) async throws {
         let c = try await PreviewLoader.load(missing, list: { _, _ in throw ArchiveNestingError(limit: limit) })
         #expect(c == .tooLarge)
+    }
+
+    /// KernirCore's refusal to extract with too little free space gets its own placeholder, with the shortfall.
+    @Test func spaceErrorMapsToNotEnoughSpace() async throws {
+        let c = try await PreviewLoader.load(missing, list: { _, _ in
+            throw ArchiveSpaceError(needed: 300_000_000, available: 100_000_000)
+        })
+        #expect(c == .notEnoughSpace(shortfall: 200_000_000))
+        #expect(PreviewLoader.content(for: ArchiveSpaceError(needed: 10, available: 10), at: nil)
+                == .notEnoughSpace(shortfall: 0))
+        #expect(PreviewLoader.content(for: ArchiveSpaceError(needed: 10, available: 20), at: nil)
+                == .notEnoughSpace(shortfall: 0))
+        #expect(PreviewLoader.content(for: ArchiveSpaceError(needed: .max, available: -1), at: nil)
+                == .notEnoughSpace(shortfall: .max))
+        #expect(PreviewLoader.content(for: ArchiveSpaceError(needed: .min, available: 1), at: nil)
+                == .notEnoughSpace(shortfall: 0))
     }
 
     /// A single odd path fails in Kernir too, so "open it in Kernir" would mislead: these keep the generic preview.

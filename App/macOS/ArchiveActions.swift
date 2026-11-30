@@ -59,8 +59,19 @@ final class ArchiveActions {
     /// Resolving the selection for Quick Look; Space again cancels it.
     private var previewTask: Task<Void, Never>?
 
+    /// File > Test Archive's read, until it ends (also once cancelled): one test at a time.
+    var testTask: Task<Void, Never>?
+
     /// Extraction and open tasks still running, by id; each removes itself when it ends.
     private var tasks: [UUID: Task<Void, Never>] = [:]
+
+    /// How long an archive inside the archive is extracted before its "Opening…" sheet shows: a small one
+    /// opens with none. Tests set `.zero` (shown at once).
+    var openingSheetDelay: Duration = .milliseconds(300)
+
+    /// Whether Lutik itself is the default app for an extracted file (`opensInKernir`). Tests pin it: this
+    /// Mac's default app for ZIP may be this build.
+    var defaultAppIsKernir: @MainActor (URL) -> Bool = { ArchiveActions.opensInKernir($0) }
 
     init(document: ArchiveDocument) {
         self.document = document
@@ -159,7 +170,7 @@ final class ArchiveActions {
 
     /// Files can be added: the archive is open in a writable format and no operation (save,
     /// extract) is running, so the model never changes under one.
-    var canAdd: Bool { model?.isEditable == true && state?.progress == nil }
+    var canAdd: Bool { model?.isEditable == true && state?.isBusy == false }
     /// `paths` (e.g. the rows under a context menu) can be deleted.
     func canRemove(_ paths: Set<String>) -> Bool { canAdd && !paths.isEmpty }
     /// The selection can be deleted.
@@ -180,11 +191,11 @@ final class ArchiveActions {
     /// There is something to extract, and no operation (save, extract, View > Text Encoding's
     /// reopen) is running: one started meanwhile would take over its progress sheet and Cancel, and
     /// the reopen renames the items it would extract.
-    var canExtract: Bool { model?.items.isEmpty == false && state?.progress == nil }
+    var canExtract: Bool { model?.items.isEmpty == false && state?.isBusy == false }
     /// `paths` can be previewed or opened, and no operation is running: View > Text Encoding's reopen
     /// renames the items, and a copy made from the old listing would be tracked under a name that is gone,
     /// so Update would add a duplicate.
-    func canOpen(_ paths: Set<String>) -> Bool { model != nil && !paths.isEmpty && state?.progress == nil }
+    func canOpen(_ paths: Set<String>) -> Bool { model != nil && !paths.isEmpty && state?.isBusy == false }
     /// The selection can be previewed or opened.
     var canOpenSelection: Bool { canOpen(state?.selection ?? []) }
     /// Quick Look can open on the selection, or close (or stop resolving) the preview.
@@ -278,10 +289,16 @@ final class ArchiveActions {
     }
 
     /// True for files `ArchiveModel.localFileURL` made: KernirCore extracts single files under
-    /// `<tmp>/Kernir/`, and the model extracts folders under `<tmp>/Kernir-<UUID>/`.
-    nonisolated static func isOwnTemporaryFile(_ url: URL) -> Bool {
-        let temporary = FileManager.default.temporaryDirectory.resolvingSymlinksInPath().pathComponents
+    /// `<tmp>/Kernir/`, and the model extracts folders under `<tmp>/Kernir-<UUID>/`; and for the Open With
+    /// copies, in `Kernir-<UUID>/` folders of `OpenedFiles.openWithFolder` (of `<tmp>` before #3 slice 7).
+    nonisolated static func isOwnTemporaryFile(_ url: URL,
+                                               openWithFolder: URL? = OpenedFiles.openWithFolder) -> Bool {
         let components = url.resolvingSymlinksInPath().pathComponents
+        if let openWith = openWithFolder?.resolvingSymlinksInPath().pathComponents,
+           components.count > openWith.count, Array(components.prefix(openWith.count)) == openWith {
+            return components[openWith.count].hasPrefix("Kernir-")
+        }
+        let temporary = FileManager.default.temporaryDirectory.resolvingSymlinksInPath().pathComponents
         guard components.count > temporary.count, Array(components.prefix(temporary.count)) == temporary
         else { return false }
         let first = components[temporary.count]
@@ -329,7 +346,7 @@ final class ArchiveActions {
     func canCopyIn(from source: ArchiveActions, paths: [String], into folder: String) -> Bool {
         guard source !== self, canAdd, hasNoSheet, let state, let model, state.renamingPath == nil,
               folder.isEmpty || model.item(at: folder)?.isDirectory == true,
-              source.document?.isClosed == false, let sourceModel = source.model, source.state?.progress == nil,
+              source.document?.isClosed == false, let sourceModel = source.model, source.state?.isBusy == false,
               !paths.isEmpty
         else { return false }
         return paths.allSatisfy { sourceModel.item(at: $0) != nil }
@@ -529,7 +546,7 @@ final class ArchiveActions {
         guard let state, let path = path ?? state.renamingPath else { return true }
         // A save (or another operation under the progress sheet) began meanwhile: the model must not change
         // under it, and the field waits for it to end.
-        if state.renamingPath == path, state.progress != nil, let model, model === renamingModel,
+        if state.renamingPath == path, state.isBusy, let model, model === renamingModel,
            model.item(at: path) != nil {
             return false
         }
@@ -857,9 +874,11 @@ final class ArchiveActions {
     }
 
     /// Extracts `paths` (everything when empty) into a folder the user picks, or with
-    /// `nextToArchive` (Option) into a new folder named after the archive beside it.
-    func extract(_ paths: Set<String>, nextToArchive: Bool) {
-        guard canExtract else { return }
+    /// `nextToArchive` (Option) into a new folder named after the archive beside it. `condition`, when
+    /// given, must hold up front (which covers the paths with no panel or alert: Option, no conflicts) and
+    /// still hold once the folder panel and conflict alerts are answered, or nothing starts (no folder made).
+    func extract(_ paths: Set<String>, nextToArchive: Bool, while condition: (@MainActor @Sendable () -> Bool)? = nil) {
+        guard canExtract, condition?() ?? true else { return }
         let archiveFolder = document?.fileURL?.deletingLastPathComponent()
         if nextToArchive, let archiveURL = document?.fileURL, let archiveFolder {
             let isVolumeSet = (model?.reader?.volumeURLs.count ?? 0) > 1
@@ -870,19 +889,20 @@ final class ArchiveActions {
             } catch where Self.isPermissionError(error) {
                 // Typically the sandbox (only the archive itself is ours, not its folder) or a
                 // read-only volume such as a disk image.
-                chooseExtractionFolder(for: paths, startingAt: archiveFolder)
+                chooseExtractionFolder(for: paths, startingAt: archiveFolder, while: condition)
                 return
             } catch {
                 present(error)
                 return
             }
-            startExtraction(paths, to: destination)
+            startExtraction(paths, to: destination, while: condition)
             return
         }
-        chooseExtractionFolder(for: paths, startingAt: archiveFolder)
+        chooseExtractionFolder(for: paths, startingAt: archiveFolder, while: condition)
     }
 
-    private func chooseExtractionFolder(for paths: Set<String>, startingAt directory: URL?) {
+    private func chooseExtractionFolder(for paths: Set<String>, startingAt directory: URL?,
+                                        while condition: (@MainActor @Sendable () -> Bool)?) {
         guard let window else { return }
         let panel = NSOpenPanel()
         panel.canChooseFiles = false
@@ -893,23 +913,24 @@ final class ArchiveActions {
         if let directory { panel.directoryURL = directory }
         panel.beginSheetModal(for: window) { [weak self] response in
             guard response == .OK, let destination = panel.url else { return }
-            self?.extractAskingAboutConflicts(paths, to: destination)
+            self?.extractAskingAboutConflicts(paths, to: destination, while: condition)
         }
     }
 
     /// Extracts into a folder the user picked. Items whose names are taken there are asked about
     /// one by one, as Finder does, before anything is written; Stop extracts nothing.
-    private func extractAskingAboutConflicts(_ paths: Set<String>, to destination: URL) {
+    private func extractAskingAboutConflicts(_ paths: Set<String>, to destination: URL,
+                                             while condition: (@MainActor @Sendable () -> Bool)?) {
         guard let model else { return }
         let scan = model.extractionConflictScan(paths.isEmpty ? nil : Self.topmost(paths), in: destination)
         if scan.conflicts.isEmpty {
-            startExtraction(paths, to: destination)
+            startExtraction(paths, to: destination, while: condition)
             return
         }
         // Never replace without asking.
         guard let window else { return }
         askAboutConflicts(scan.conflicts[...], of: scan, resolved: [:], in: window) { [weak self] resolutions in
-            self?.startExtraction(paths, to: destination, resolutions: resolutions)
+            self?.startExtraction(paths, to: destination, resolutions: resolutions, while: condition)
         }
     }
 
@@ -996,9 +1017,15 @@ final class ArchiveActions {
 
     /// Extracts with the progress sheet up; Cancel cancels. Shows the result in Finder (`ExtractionReveal`).
     private func startExtraction(_ paths: Set<String>, to destination: URL,
-                                 resolutions: [String: ExtractionConflictResolution] = [:]) {
+                                 resolutions: [String: ExtractionConflictResolution] = [:],
+                                 while condition: (@MainActor @Sendable () -> Bool)? = nil) {
         // A folder panel or conflict alert answered after another operation began: never two at once.
-        guard let state, let model, state.progress == nil else { return }
+        guard let state, let model, !state.isBusy else { return }
+        // The window changed while the folder panel or a conflict alert was up.
+        if let condition, !condition() {
+            NSSound.beep()
+            return
+        }
         let request = paths.isEmpty ? nil : Self.topmost(paths)
         // The sheet's identity comes first: only its own updates may move its bar.
         let name = document?.displayName ?? destination.lastPathComponent
@@ -1094,7 +1121,7 @@ final class ArchiveActions {
             var firstError: (any Error)?
             for path in paths {
                 do {
-                    entries.append(PreviewEntry(path: path, url: try await model.localFileURL(for: path)))
+                    entries.append(PreviewEntry(path: path, url: try await model.localFileURL(for: path, purpose: .preview)))
                 } catch {
                     firstError = firstError ?? error
                 }
@@ -1166,9 +1193,11 @@ final class ArchiveActions {
         open(state?.selection ?? [])
     }
 
-    /// Folders open or close in place; files are extracted and opened in their default app.
+    /// Folders open or close in place; files are extracted and opened in their default app. The archives Lutik
+    /// opens itself go last, one after another under one "Opening…" sheet (`openNestedArchives`).
     func open(_ paths: Set<String>) {
         guard canOpen(paths), let state, let model else { return }
+        var archives: [String] = []
         for path in ordered(paths) {
             guard let item = model.item(at: path) else { continue }
             if item.isDirectory {
@@ -1177,10 +1206,13 @@ final class ArchiveActions {
                 } else {
                     state.expanded.insert(item.id)
                 }
+            } else if NestedArchive.isArchiveEntry(name: item.path) {
+                archives.append(item.path)
             } else {
                 openFile(item.path)
             }
         }
+        openNestedArchives(archives)
     }
 
     /// The extracted file for the entry at `path` (`ArchiveModel.localFileURL(for:)`): the
@@ -1188,23 +1220,104 @@ final class ArchiveActions {
     /// re-extract: like opening, it waits for no operation to run (`canOpen`), since a save or
     /// View > Text Encoding's reopen replaces the reader it would read; `CancellationError` then.
     func localFileURL(for path: String) async throws -> URL {
-        guard let model, state?.progress == nil else { throw CancellationError() }
-        return try await model.localFileURL(for: path)
+        guard let model, state?.isBusy == false else { throw CancellationError() }
+        return try await model.localFileURL(for: path, purpose: .preview)
     }
 
     /// Whether the file at `path` can be opened in an app: a file, not a folder, and no operation
     /// running, as for `canOpen`: the preview window's Open With comes here,
     /// not through `open(_:)`.
     func canOpenFile(_ path: String) -> Bool {
-        state?.progress == nil && model?.item(at: path).map { !$0.isDirectory } == true
+        state?.isBusy == false && model?.item(at: path).map { !$0.isDirectory } == true
     }
 
     /// Opens the file at `path` in `app`, or in its default app when nil: double-click, ⌘↓ and
     /// the preview's Open With all come here. The app gets a copy (`copyForOpening`) whose
     /// changes come back on close; Lutik itself (an archive inside the archive) opens it as an
-    /// untitled document of its own. Never the preview's stand-in: the entry's real file.
+    /// untitled document of its own. Never the preview's stand-in: the entry's real file. An archive Lutik
+    /// opens itself (`NestedArchive.isArchiveEntry`) opens there with no app given (`openNestedArchives`).
     func openFile(_ path: String, withApplicationAt app: URL? = nil) {
+        if app == nil, NestedArchive.isArchiveEntry(name: path) {
+            openNestedArchives([path])
+        } else {
+            openCopy(path, in: app)
+        }
+    }
+
+    /// The row menu's Open With Default App: each file goes to its default app as another file does, an archive
+    /// too (`openCopy`), with no "Opening…" sheet.
+    func openInDefaultApp(_ paths: Set<String>) {
+        for path in ordered(paths).filter(canOpenFile) { openCopy(path, in: nil) }
+    }
+
+    /// Opens the archives at `paths`, entries named as ones, in Lutik one after another, each as an untitled copy
+    /// that names this window's archive in its subtitle. One "Opening “inner.zip”…" sheet names the one being
+    /// extracted, once that runs past `openingSheetDelay`, and goes when the last window shows; Cancel opens no
+    /// more and leaves no copy. An entry `Archive.detectFormat(at:)` finds no archive in goes to its default app
+    /// as any other file, under the same sheet (`openNotAnArchive`); an error shows once the rest are open.
+    private func openNestedArchives(_ paths: [String]) {
+        let paths = paths.filter(canOpenFile)
+        guard let state, let model, let first = paths.first else { return }
+        let parentName = document?.nameForNestedChildren
+        let sheet = OpeningSheet(state: state, title: Self.openingTitle(first))
+        let task = track { [weak self] in
+            // The extracted file can be the reader's cache, which goes with the reader: kept until it is copied.
+            let reader = model.reader
+            defer { withExtendedLifetime(reader) {} }
+            var firstError: (any Error)?
+            for path in paths {
+                sheet.title = Self.openingTitle(path)
+                do {
+                    let local = try await model.localFileURL(for: path, purpose: .preview)
+                    let isArchive = await Task.detached { Archive.detectFormat(at: local) != nil }.value
+                    try Task.checkCancellation()
+                    guard isArchive else {
+                        // In this task: the sheet's Cancel stops it too.
+                        try await self?.openNotAnArchive(path, of: model)
+                        continue
+                    }
+                    let origin = parentName.map { ArchiveDocument.NestedOrigin(parentName: $0, entryPath: path) }
+                    try await Self.openAsUntitledCopy(of: local, quarantinedLike: model.quarantineSources, origin: origin)
+                } catch {
+                    if Self.isCancellation(error) { break }
+                    if firstError == nil { firstError = error }
+                }
+            }
+            // Gone once the last window shows, not before its (main-thread) copy and read.
+            sheet.finish()
+            // An earlier archive's error shows even after a Cancel: that archive was not opened. Not once the
+            // window has closed: a closed window presents nothing (`cancelAll`).
+            if let firstError, let self, self.document?.isClosed == false { self.present(firstError) }
+        }
+        sheet.cancel = { task.cancel() }
+        sheet.show(after: openingSheetDelay)
+    }
+
+    private static func openingTitle(_ path: String) -> String {
+        let name = (path as NSString).lastPathComponent
+        return String(localized: "Opening “\(name)”…",
+                      comment: "Title of the progress sheet while an archive inside the archive is extracted to open it in a window of its own. %@ = its name.")
+    }
+
+    /// Gives `path`, an entry `openNestedArchives` found no archive in, to its default app through a tracked copy,
+    /// as `openCopy` does, but in that open's task: its sheet's Cancel meanwhile launches nothing and leaves no
+    /// copy. When that app is Lutik itself, nothing is copied or launched: it throws what Lutik's own open of the
+    /// file would, `unsupportedFormat`.
+    private func openNotAnArchive(_ path: String, of model: ArchiveModel) async throws {
+        let opensInKernir = defaultAppIsKernir
+        let url = try await model.copyForOpening(path) { local in
+            if opensInKernir(local) { throw ArchiveError.unsupportedFormat }
+        }
+        try Self.launchCopy(url, in: nil, of: model.openedFiles)
+        watchCopies([url], of: model.openedFiles)
+    }
+
+    /// `openFile` for a file that goes to `app`, or its default app when nil, through a copy. An archive whose
+    /// default app is Lutik itself opens in Lutik instead, as an untitled copy.
+    private func openCopy(_ path: String, in app: URL?) {
         guard let model, canOpenFile(path) else { return }
+        let opensInKernir = defaultAppIsKernir
+        let origin = document.map { ArchiveDocument.NestedOrigin(parentName: $0.nameForNestedChildren, entryPath: path) }
         _ = track { [weak self] in
             // An inner archive's extracted file can be the reader's cache, which goes with the reader: a save
             // meanwhile adopts a new one, so this one is kept until the file is copied.
@@ -1216,7 +1329,7 @@ final class ArchiveActions {
                 // window tracks: only files opened in other apps come back on close.
                 let archive: URL
                 if let app, Self.isKernir(app) {
-                    archive = try await model.localFileURL(for: path)
+                    archive = try await model.localFileURL(for: path, purpose: .preview)
                 } else {
                     do {
                         // Copies off the main actor; a close or `cancelAll()` meanwhile, or once
@@ -1225,15 +1338,17 @@ final class ArchiveActions {
                         // from the start: a rename or a swap of names meanwhile never opens another
                         // item, nor fails to find this one.
                         let url = try await model.copyForOpening(path) { local in
-                            if app == nil, Self.opensInKernir(local) { throw InnerArchive(local: local) }
+                            if app == nil, opensInKernir(local) { throw InnerArchive(local: local) }
                         }
-                        return try Self.launchCopy(url, in: app, of: model.openedFiles)
+                        try Self.launchCopy(url, in: app, of: model.openedFiles)
+                        self?.watchCopies([url], of: model.openedFiles)
+                        return
                     } catch let inner as InnerArchive {
                         archive = inner.local
                     }
                 }
                 try Task.checkCancellation()
-                try await Self.openAsUntitledCopy(of: archive, quarantinedLike: model.quarantineSources)
+                try await Self.openAsUntitledCopy(of: archive, quarantinedLike: model.quarantineSources, origin: origin)
             } catch {
                 if !Self.isCancellation(error) { self?.present(error) }
             }
@@ -1244,6 +1359,22 @@ final class ArchiveActions {
     /// untitled document instead (`openAsUntitledCopy`), with no copy made or tracked.
     private struct InnerArchive: Error {
         let local: URL
+    }
+
+    /// Watches the copies just handed to another app while the archive is open: what that app saves goes in
+    /// as an Update of the window's model at the time (Revert to Saved makes a new one), when it can take it
+    /// (`ArchiveDocument.applyWatchedChange`); a read-only archive's is held for Save As, asked about once.
+    /// Each watch starts in a task of its own: the opening, and an error it shows, don't wait for a copy to be hashed.
+    private func watchCopies(_ urls: [URL], of openedFiles: OpenedFiles) {
+        for url in urls {
+            Task { [weak self, weak openedFiles] in
+                await openedFiles?.watch(url) { [weak self, weak openedFiles] file in
+                    guard let document = self?.document, let model = document.model, let openedFiles,
+                          model.openedFiles === openedFiles else { return false }
+                    return await document.applyWatchedChange(file)
+                }
+            }
+        }
     }
 
     /// Hands the copy at `url`, just made by `copyForOpening`, to `app` (`launch`). A task cancelled
@@ -1269,16 +1400,18 @@ final class ArchiveActions {
     }
 
     /// Whether the app at `app` is this Lutik.
-    static func isKernir(_ app: URL) -> Bool {
+    nonisolated static func isKernir(_ app: URL) -> Bool {
         app.standardizedFileURL.resolvingSymlinksInPath() == Bundle.main.bundleURL.standardizedFileURL.resolvingSymlinksInPath()
     }
 
     /// Opens an archive as a new untitled document named after it, reading from a copy the new
     /// document owns and deletes on close. Never added to Open Recent; ⌘S runs the Save panel.
     /// The copy gets the quarantine of the archive it came out of, `outer` (`QuarantinePropagation`):
-    /// in the sandbox it only has Lutik's own, which is never carried over.
+    /// in the sandbox it only has Lutik's own, which is never carried over. `origin`: the archive it came out of,
+    /// for the subtitle.
     @discardableResult
-    static func openAsUntitledCopy(of url: URL, quarantinedLike outer: [URL] = []) async throws -> ArchiveDocument {
+    static func openAsUntitledCopy(of url: URL, quarantinedLike outer: [URL] = [],
+                                   origin: ArchiveDocument.NestedOrigin? = nil) async throws -> ArchiveDocument {
         let folder = FileManager.default.temporaryDirectory
             .appendingPathComponent("Kernir-\(UUID().uuidString)", isDirectory: true)
         try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
@@ -1300,6 +1433,7 @@ final class ArchiveActions {
         document.ownedTemporaryDirectory = folder
         document.fileURL = nil
         document.displayName = url.deletingPathExtension().lastPathComponent
+        document.nestedOrigin = origin
         controller.addDocument(document)
         document.makeWindowControllers()
         document.showWindows()
@@ -1381,6 +1515,7 @@ final class ArchiveActions {
                 } catch {
                     return
                 }
+                self?.watchCopies(copies, of: model.openedFiles)
             }
             if let firstError { self?.present(firstError) }
         }
@@ -1439,13 +1574,14 @@ final class ArchiveActions {
     private static let shareLog = Logger(subsystem: "com.kernir.app", category: "Share")
 
     /// Share…: each item, in the window's order, is extracted to a temporary file (`ArchiveModel.localFileURL(for:)`,
-    /// as Quick Look and drag-out get it) and copied under its entry's name (`makeShareCopy`), never handing out
-    /// the reader's cache, which a save deletes while AirDrop may still read it. A folder's extraction goes once
-    /// its copy is made, off the main actor once the picker shows (`extractedFolder`): repeated Shares leave one
-    /// copy each, not two. One job at a time, which `cancelAll()` cancels; the picker then shows at the row of
-    /// the first item, `rows` being the table's rows as the menu was built (`ArchiveTableDragSelection.rowsTaken`),
-    /// or the table's visible part if that row scrolled away meanwhile (`shownRect`). Items that fail are left
-    /// out and the picker shows the rest; the first error shows once the picker is gone.
+    /// as Quick Look gets it; a drag out writes its own, `ArchiveDragOut`) and copied under its entry's name
+    /// (`makeShareCopy`), never handing out the reader's cache, which a save deletes while AirDrop may still read
+    /// it. A folder's extraction goes once its copy is made, off the main actor once the picker shows
+    /// (`extractedFolder`): repeated Shares leave one copy each, not two. One job at a time, which `cancelAll()`
+    /// cancels; the picker then shows at the row of the first item, `rows` being the table's rows as the menu was
+    /// built (`ArchiveTableDragSelection.rowsTaken`), or the table's visible part if that row scrolled away
+    /// meanwhile (`shownRect`). Items that fail are left out and the picker shows the rest; the first error shows
+    /// once the picker is gone.
     @discardableResult
     func share(_ paths: Set<String>,
                rows: @MainActor () -> [ArchiveTableDragSelection.Row] = { [] }) -> Task<Void, Never>? {
@@ -1469,7 +1605,7 @@ final class ArchiveActions {
                 // The item extracted: `localFileURL` looks it up with no suspension before.
                 let item = model.item(at: path)
                 do {
-                    let local = try await model.localFileURL(for: path)
+                    let local = try await model.localFileURL(for: path, purpose: .preview)
                     try Task.checkCancellation()
                     let copy = try await makeShareCopy(local, ArchiveEntry.name(of: path))
                     files.append(copy)
@@ -1709,5 +1845,60 @@ private final class UndoObserverBag: @unchecked Sendable {
 
     deinit {
         for token in tokens { NotificationCenter.default.removeObserver(token) }
+    }
+}
+
+/// `ArchiveActions.openNestedArchives`' "Opening “inner.zip”…" sheet: shown once the work runs past a delay
+/// (none for a small archive), naming the archive being opened, gone at `finish()`.
+@MainActor
+private final class OpeningSheet {
+    private weak var state: ArchiveWindowState?
+    private var operation: OperationProgress
+    private var isFinished = false
+    private var delayed: Task<Void, Never>?
+
+    init(state: ArchiveWindowState, title: String) {
+        self.state = state
+        operation = OperationProgress(title: title, fraction: nil, cancel: nil)
+        // Nothing else starts, nor opens the same entry again, while the sheet waits for its delay.
+        state.isAwaitingProgress = true
+    }
+
+    var title: String {
+        get { operation.title }
+        set {
+            operation.title = newValue
+            if isShown { state?.progress?.title = newValue }
+        }
+    }
+
+    var cancel: (@MainActor () -> Void)? {
+        get { operation.cancel }
+        set { operation.cancel = newValue }
+    }
+
+    private var isShown: Bool { state?.progress?.id == operation.id }
+
+    /// Shows the sheet now for a zero `delay`, else after it if the work still runs and no other sheet is up.
+    func show(after delay: Duration) {
+        guard delay > .zero else { return present() }
+        delayed = Task { [weak self] in
+            try? await Task.sleep(for: delay)
+            self?.present()
+        }
+    }
+
+    private func present() {
+        guard !isFinished, let state, state.progress == nil else { return }
+        state.progress = operation
+    }
+
+    /// Also ends a pending `show(after:)` wait, which would otherwise sleep out its delay.
+    func finish() {
+        isFinished = true
+        delayed?.cancel()
+        delayed = nil
+        state?.isAwaitingProgress = false
+        if isShown { state?.progress = nil }
     }
 }

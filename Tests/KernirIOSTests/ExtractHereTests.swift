@@ -856,6 +856,11 @@ import UIKit
         state.macMetadataQuestion = false
         #expect(state.canShowExtractHereAlert)
 
+        state.testBeforeReplaceQuestion = true
+        #expect(!state.canShowExtractHereAlert, "the test-before-replacing question is up")
+        state.testBeforeReplaceQuestion = false
+        #expect(state.canShowExtractHereAlert)
+
         state.alert = AlertContent(title: "Other", message: "")
         #expect(!state.canShowExtractHereAlert, "another alert is up")
         state.dismissAlert()
@@ -902,6 +907,36 @@ import UIKit
         #expect(names(in: folder) == ["deflate.zip"])
         #expect(grants.scope.isBalanced)
         state.macMetadataQuestion = false
+        #expect(state.canExtractHere)
+    }
+
+    /// Save's "Test “x” before replacing it?" holds Extract Here back as the Mac metadata question does: off
+    /// while it is up, and a pick that comes back meanwhile extracts nothing (`isReadyForExtractHere`).
+    /// Mutant: the gate without `testBeforeReplaceQuestion`.
+    @Test func extractHereWaitsForTheTestBeforeReplaceQuestion() async throws {
+        let grants = makeGrants()
+        defer { grants.remove() }
+        let state = try await open()
+        let folder = folder(of: state)
+        state.folderAccessStore = grants.store
+        #expect(state.canExtractHere)
+
+        state.testBeforeReplaceQuestion = true
+        #expect(!state.canExtractHere)
+        await state.extractHere(nil)
+        #expect(state.extractHereRequest == nil)
+        state.testBeforeReplaceQuestion = false
+        #expect(state.canExtractHere)
+
+        // The pick comes back while the question is up: granted, but nothing extracted.
+        await state.extractHere(nil)
+        #expect(state.extractHereRequest?.step == .grant)
+        state.testBeforeReplaceQuestion = true
+        await state.extractHereFolderPicked(folder)
+        #expect(state.extractHereRequest == nil)
+        #expect(names(in: folder) == ["deflate.zip"])
+        #expect(grants.scope.isBalanced)
+        state.testBeforeReplaceQuestion = false
         #expect(state.canExtractHere)
     }
 

@@ -1,0 +1,10 @@
+#!/bin/bash
+# Fake Sparkle sign_update (tests only; never touches a key). Logs its args to FAKE_LOG and prints the
+# real tool's one-line output for the last argument: sparkle:edSignature="..." length="<bytes>".
+# FAKE_SIGN_LENGTH overrides the length; FAKE_SIGN_FAIL=1 exits 1.
+printf 'sign_update %s\n' "$*" >> "${FAKE_LOG:-/dev/null}"
+[ "${FAKE_SIGN_FAIL:-0}" = 1 ] && { echo "fake sign_update: failure" >&2; exit 1; }
+for a in "$@"; do f="$a"; done
+[ -f "${f:-}" ] || { echo "fake sign_update: no such file: ${f:-}" >&2; exit 1; }
+printf 'sparkle:edSignature="%s" length="%s"\n' "${FAKE_SIGN_SIG:-ZmFrZVNpZ25hdHVyZUZvclRlc3RzT25seQ+/AB==}" \
+  "${FAKE_SIGN_LENGTH:-$(stat -f %z "$f")}"

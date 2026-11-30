@@ -36,7 +36,10 @@ extension ArchiveDocument {
         if let error = SplitSetPlacement.splitDestinationError(url, sources: sources) {
             return finishSave(error, completionHandler)
         }
-        var changes = model.changes
+        // With the changes held for Save As (`ArchiveModel.saveChanges(as:)`); they stay held for the document,
+        // which stays on the read-only original, so a later Save As still writes them.
+        let heldWritten = settings.format.isWritable ? Set(model.heldUpdates.map(\.snapshot)) : []
+        var changes = model.saveChanges(as: settings.format)
         changes.comment = .keep
         // Whether the panel's Replace covers what is there: anything that turns up at a free name while
         // the set is written is refused, never trashed or replaced.
@@ -50,11 +53,18 @@ extension ArchiveDocument {
                                           fraction: nil, cancel: { cancellation.cancel() })
         let progress = state.progressHandler(for: operation.id)
         state.progress = operation
+        // A change another app saves to a watched copy meanwhile waits for the set (`finishSave` releases it, on
+        // every path from here): a held change replaced now would delete the snapshot the set is read from.
+        openedFiles.holdChanges()
         performAsynchronousFileAccess { fileAccessDone in
             let task = Task { @MainActor in
                 let error = await job.run(progress: progress)
                 fileAccessDone()
-                if error == nil { self.savedSplitSet = true }
+                if error == nil {
+                    self.savedSplitSet = true
+                    // The set holds the held edits: the close review doesn't ask about them again.
+                    if !heldWritten.isEmpty, self.model === model { model.noteHeldUpdatesWritten(heldWritten) }
+                }
                 self.finishSave(error, completionHandler)
             }
             cancellation.register(task)

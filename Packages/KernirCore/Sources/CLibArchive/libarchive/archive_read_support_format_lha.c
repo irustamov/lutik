@@ -496,8 +496,13 @@ archive_read_format_lha_read_header(struct archive_read *a,
 		 * the mark of the end of the archive.
 		 */
 		signature = __archive_read_ahead(a, sizeof(signature[0]), NULL);
-		if (signature == NULL || signature[0] == 0)
+		if (signature == NULL || signature[0] == 0) {
+			/* Kernir patch 0028: read a filtered stream to its
+			 * end so the filter checks its trailer. */
+			if (__archive_read_kernir_drain_filters(a) != ARCHIVE_OK)
+				return (ARCHIVE_FATAL);
 			return (ARCHIVE_EOF);
+		}
 		return (truncated_error(a));
 	}
 
@@ -514,8 +519,13 @@ archive_read_format_lha_read_header(struct archive_read *a,
 		signature = p;
 	}
 	/* signature[0] == 0 means the end of an LHa archive file. */
-	if (signature[0] == 0)
+	if (signature[0] == 0) {
+		/* Kernir patch 0028: read a filtered stream to its end so
+		 * the filter checks its trailer; a plain lha stops here. */
+		if (__archive_read_kernir_drain_filters(a) != ARCHIVE_OK)
+			return (ARCHIVE_FATAL);
 		return (ARCHIVE_EOF);
+	}
 
 	/*
 	 * Check the header format and method type.

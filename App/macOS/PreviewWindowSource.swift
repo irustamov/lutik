@@ -40,7 +40,7 @@ final class PreviewWindowSource: NSObject {
     /// `deinit` if the source goes first (a window that never closed). `nonisolated(unsafe)` only so
     /// `deinit`, which is nonisolated, can remove it: it is set in `init` and cleared on the main actor.
     nonisolated(unsafe) private var becomeMainObserver: (any NSObjectProtocol)?
-    /// An operation runs (`state.progress`): Open With and Share wait for it
+    /// An operation runs (`state.isBusy`): Open With and Share wait for it
     /// (`previewWindowCanOpen`, `previewWindowCanShare`).
     private var isOperationRunning = false
 
@@ -80,7 +80,7 @@ final class PreviewWindowSource: NSObject {
     /// progress update.
     private func observeProgress() {
         let isRunning = withObservationTracking {
-            state.progress != nil
+            state.isBusy
         } onChange: { [weak self] in
             Task { @MainActor in self?.observeProgress() }
         }
@@ -356,7 +356,7 @@ extension PreviewWindowSource: PreviewWindowControllerDelegate {
     /// whose extracted file Share copies, and a vanished entry isn't extracted again meanwhile
     /// (`ArchiveActions.localFileURL`).
     func previewWindowCanShare(_ item: PreviewItem) -> Bool {
-        state.progress == nil
+        !state.isBusy
     }
 
     func previewWindowOpen(_ item: PreviewItem, withApplicationAt app: URL?) {

@@ -170,6 +170,34 @@ __archive_read_kernir_names_allowance(struct archive_read *a,
 }
 
 /*
+ * Kernir patch 0028: tar's drain at its end blocks (patch 0006), shared by
+ * the cpio, lha, iso9660, rar and streaming zip readers at their end of
+ * archive.
+ * When the format reads through a filter (gzip, bzip2, xz, uu, ...; the
+ * client reader alone has no upstream), read and discard the rest of the
+ * stream, so the top filter reaches its end and checks its trailer. A filter
+ * error (a bad gzip CRC, a truncated stream) is ARCHIVE_FATAL with the
+ * filter's message. Unfiltered input is not read: a plain archive stops at
+ * its end marker, however long what follows.
+ */
+int
+__archive_read_kernir_drain_filters(struct archive_read *a)
+{
+	const void *h;
+	ssize_t rest;
+
+	while (a->filter != NULL && a->filter->upstream != NULL) {
+		h = __archive_read_ahead(a, 1, &rest);
+		if (rest < 0)
+			return (ARCHIVE_FATAL);
+		if (h == NULL || rest == 0)
+			break;
+		__archive_read_consume(a, rest);
+	}
+	return (ARCHIVE_OK);
+}
+
+/*
  * Record the do-not-extract-to file. This belongs in archive_read_extract.c.
  */
 void

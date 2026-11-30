@@ -28,7 +28,12 @@ enum AboutCredits {
             string: "\n\n" + String(localized: "Acknowledgements") + "\n\n",
             attributes: [.font: NSFont.boldSystemFont(ofSize: size), .foregroundColor: NSColor.labelColor]))
         guard let url = Bundle.main.url(forResource: "THIRD_PARTY_NOTICES", withExtension: "md"),
-              let text = try? String(contentsOf: url, encoding: .utf8) else { return result }
+              let notices = try? String(contentsOf: url, encoding: .utf8) else { return result }
+        #if KERNIR_UPDATES
+        let text = notices
+        #else
+        let text = ThirdPartyNotices.withoutSparkle(notices)
+        #endif
 
         // Inline-only markdown would turn a fenced block (the license) into one code span
         // and lose its line breaks, so fenced blocks go in verbatim and only prose is parsed.

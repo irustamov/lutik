@@ -47,6 +47,9 @@ struct LibArchiveReader: ArchiveReading {
     let symlinkTargetByPath: [String: String]
     /// Normalized hardlink targets of the winning hardlink headers, by normalized path.
     let hardlinkTargetByPath: [String: String]
+    /// Non-directory paths whose winning header is a symlink, device, FIFO or socket: no data to read. A tar
+    /// hardlink (file type 0) is not in it.
+    let nonRegularPaths: Set<String>
     /// Paths whose winning header has no stored bytes a save may keep: a declared or empty name
     /// (`EntryNameDecoder.storableRawName`), or a name that does not decode to exactly the path (or path + "/" for
     /// a folder), such as a "./", "//", ".." or leading "/" spelling. A repack never writes these under their
@@ -77,11 +80,18 @@ struct LibArchiveReader: ArchiveReading {
         let symlinkTarget: String?
         /// The header's name decodes to exactly `path` (`EntryNameDecoder.readsAsPath`) and has storable raw bytes.
         let nameReadsAsPath: Bool
+        /// A symlink, device, FIFO or socket: no data to read (`nonRegularPaths`).
+        let isSpecialFile: Bool
 
         func makeEntry() -> ArchiveEntry {
             ArchiveEntry(path: path, isDirectory: isDirectory, size: size, compressedSize: nil,
                          modificationDate: modificationDate, isEncrypted: isEncrypted, permissions: permissions)
         }
+    }
+
+    /// A symlink, character or block device, FIFO or socket.
+    static func isSpecialFileType(_ type: mode_t) -> Bool {
+        [S_IFLNK, S_IFCHR, S_IFBLK, S_IFIFO, S_IFSOCK].map { mode_t($0) }.contains(type)
     }
 
     /// Headers per chunk of the walk's header list (`walkHeaders`).
@@ -106,15 +116,20 @@ struct LibArchiveReader: ArchiveReading {
         /// whether `n` is exactly that path (`EntryNameDecoder.readsAsPath`); nil for a name that normalizes to nothing.
         func pathAndKind(_ n: String, format: ArchiveFormat)
             -> (path: String, isDirectory: Bool, readsAsPath: Bool)? {
-            // libarchive stops converting CAB "\" separators at the first one that could be a CP932 trail
-            // byte (表 = 0x95 0x5C), so finish the job on the decoded name. CAB has no links to convert.
-            let rawName = format == .cab && !isRaw ? n.replacingOccurrences(of: "\\", with: "/") : n
+            let rawName = LibArchiveReader.separatedName(n, format: format, isRaw: isRaw)
             guard let path = EntryPath.normalize(rawName) else { return nil }
             // The byte "/", never a Character `hasSuffix`: after a Prepend scalar (`d\u{600}/`) the last Character
             // is `\u{600}/`, which is not "/".
             let isDirectory = fileType == mode_t(S_IFDIR) || rawName.utf8.last == UInt8(ascii: "/")
             return (path, isDirectory, EntryNameDecoder.readsAsPath(n, path: path, isDirectory: isDirectory))
         }
+    }
+
+    /// The decoded name `n` with "/" separators, before `EntryPath.normalize`: libarchive stops converting CAB "\"
+    /// separators at the first one that could be a CP932 trail byte (表 = 0x95 0x5C), so finish the job on the decoded
+    /// name. CAB has no links to convert. Shared by the walk and `extractEntryForPreview`, so both match one path.
+    static func separatedName(_ n: String, format: ArchiveFormat, isRaw: Bool) -> String {
+        format == .cab && !isRaw ? n.replacingOccurrences(of: "\\", with: "/") : n
     }
 
     /// Reads every header, then chooses the archive's one name encoding from all of its undeclared non-ASCII
@@ -248,7 +263,8 @@ struct LibArchiveReader: ArchiveReading {
                                      size: isDir || h.isRaw ? nil : h.size, ordinal: h.ordinal, isRaw: h.isRaw,
                                      modificationDate: h.modificationDate, permissions: h.permissions,
                                      hardlinkTarget: target, symlinkTarget: symlink,
-                                     nameReadsAsPath: exact && h.storable))
+                                     nameReadsAsPath: exact && h.storable,
+                                     isSpecialFile: !isDir && Self.isSpecialFileType(h.fileType)))
             }
         }
         willVisit(usable.count)
@@ -287,7 +303,7 @@ struct LibArchiveReader: ArchiveReading {
     /// multi-volume set `url` belongs to (`VolumeSetResolver`), else `url` alone. The one place that turns
     /// the opened file into parts; every later read takes them from here (`makeSession`, `session.urls`).
     /// A missing `url` throws `.io` from its stamp, as for a single file.
-    private static func volumes(of url: URL) throws -> (parts: [URL], stamps: [FileStamp]) {
+    static func volumes(of url: URL) throws -> (parts: [URL], stamps: [FileStamp]) {
         let stamp = try FileStamp(url: url)
         guard let parts = try VolumeSetResolver.resolve(url) else { return ([url], [stamp]) }
         return (parts, try parts.map { part throws(ArchiveError) in try FileStamp(url: part) })
@@ -302,6 +318,7 @@ struct LibArchiveReader: ArchiveReading {
         var ordinalByPath: [String: Int] = [:]
         var symlinks: [String: String] = [:]
         var hardlinks: [String: String] = [:]
+        var nonRegular = Set<String>()
         var inexact = Set<String>()
         var anyEncrypted = false
 
@@ -323,6 +340,7 @@ struct LibArchiveReader: ArchiveReading {
                 ordinalByPath[path] = h.ordinal
                 hardlinks[path] = h.hardlinkTarget
                 symlinks[path] = h.symlinkTarget
+                if h.isSpecialFile { nonRegular.insert(path) } else { nonRegular.remove(path) }
                 if h.nameReadsAsPath { inexact.remove(path) } else { inexact.insert(path) }
             }
         }
@@ -368,6 +386,7 @@ struct LibArchiveReader: ArchiveReading {
                                 password: password, headerOrdinalByPath: ordinalByPath,
                                 hasHardlinks: anyHardlink, nameDecoding: decoding,
                                 symlinkTargetByPath: symlinks, hardlinkTargetByPath: hardlinks,
+                                nonRegularPaths: nonRegular,
                                 inexactStoredNames: inexact, comment: comment, volumeURLs: parts, stamps: stamps,
                                 cache: TemporaryExtractionCache())
     }
@@ -499,7 +518,7 @@ struct LibArchiveReader: ArchiveReading {
     }
 
     /// `ZipEncryptionProbe` on a zip's parts: joined for a byte split, else the last file (`isByteSplit`).
-    private static func probeZip(_ parts: [URL]) throws
+    static func probeZip(_ parts: [URL]) throws
         -> (encryption: ArchiveEncryption, method: ArchiveCompressionMethod?, strongEncryption: Bool) {
         try isByteSplit(parts) ? ZipEncryptionProbe.detect(parts: parts)
                                : ZipEncryptionProbe.detect(at: parts[parts.count - 1])
@@ -519,7 +538,7 @@ struct LibArchiveReader: ArchiveReading {
     /// Maps a failed header read of the listing walk. `ordinal` is the header being read, `firstEncrypted`
     /// the first encrypted non-empty header the walk has returned (7z arbitration). `url` is the
     /// opened file; the follow-up reads take every part from `session.urls`.
-    private static func headerFailure(_ error: Error, session: ReadSession, url: URL, password: String?,
+    static func headerFailure(_ error: Error, session: ReadSession, url: URL, password: String?,
                                       ordinal: Int, firstEncrypted: Int?) -> Error {
         let format = mapArchiveFormat(formatCode: session.formatCode, filterCodes: session.filterCodes)
         guard let format else { return ArchiveError.unsupportedFormat }
@@ -754,7 +773,7 @@ struct LibArchiveReader: ArchiveReading {
         let fm = FileManager.default
         let staging = cache.root.appendingPathComponent(".staging-\(UUID().uuidString)", isDirectory: true)
         defer { try? fm.removeItem(at: staging) }
-        try extractEntries(selection: [source], to: staging, progress: nil)
+        try extractEntries(selection: [source], to: staging, progress: nil, drainCompressedTrailer: false)
 
         let destination = cache.destination(for: n)
         do {

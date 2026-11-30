@@ -254,6 +254,50 @@
         }
       }
     },
+    "“%@” can't be changed.": {
+      "comment": "Alert title when a file opened from a read-only archive (RAR, ISO…) was saved in another app: the archive can't take the edit. %@ = the archive's file name.",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "“%@” can't be changed."
+          }
+        }
+      }
+    },
+    "To keep your edit, save a copy as ZIP or 7z.": {
+      "comment": "Alert text under ““x.rar” can't be changed.”: a file opened from a read-only archive was saved in another app; Save As writes the edit into a ZIP or 7z copy.",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "To keep your edit, save a copy as ZIP or 7z."
+          }
+        }
+      }
+    },
+    "Ignore": {
+      "comment": "Button in the alert about an edit a read-only archive can't take: dismisses it; the edit waits for Save As or the close review.",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Ignore"
+          }
+        }
+      }
+    },
+    "To keep your changes, save a copy of the archive as ZIP or 7z. The file is deleted when the archive closes.": {
+      "comment": "Alert text under “… but this archive can't be updated.” in the close review, for a file opened from a read-only archive (RAR, ISO…) and changed in another app: Save As… writes the change into a ZIP or 7z copy; the file itself is in a temporary folder.",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "To keep your changes, save a copy of the archive as ZIP or 7z. The file is deleted when the archive closes."
+          }
+        }
+      }
+    },
     "Revert to Saved": {
       "comment": "File menu command that discards unsaved edits to the archive.",
       "localizations": {
@@ -1841,6 +1885,52 @@
         }
       }
     },
+    "Open With Default App": {
+      "comment": "Archive rows' context-menu item for an archive inside the archive: opens it in its default app (Open and a double-click open it in this app).",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Open With Default App"
+          }
+        }
+      }
+    },
+    "Opening “%@”…": {
+      "comment": "Title of the progress sheet while an archive inside the archive is extracted to open it in a window of its own. %@ = its name.",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Opening “%@”…"
+          }
+        }
+      }
+    },
+    "%@ — in “%@”": {
+      "comment": "Subtitle of an archive opened from inside another archive. %1$@ = format and size (e.g. “7z · 120 MB”), %2$@ = the outer archive's name.",
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%1$@ — in “%2$@”"
+          }
+        }
+      }
+    },
+    "In “%@”": {
+      "comment": "Subtitle of an archive opened from inside another archive when neither its format nor its size is known (a locked one). %@ = the outer archive's name.",
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "In “%@”"
+          }
+        }
+      }
+    },
     "Open with %@": {
       "comment": "Tooltip of the preview window's Open With button: %@ = the default app's name (e.g. “Preview”).",
       "localizations": {
@@ -2125,6 +2215,215 @@
           "stringUnit": {
             "state": "translated",
             "value": "Formats marked Default open in %@ when you double-click them in Finder. Make Default for All skips ISO, so Finder keeps mounting disk images."
+          }
+        }
+      }
+    },
+    "Test Archive": {
+      "comment": "File menu command: reads every item of the archive file to find damaged ones.",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Test Archive"
+          }
+        }
+      }
+    },
+    "Testing “%@”…": {
+      "comment": "Title of the progress sheet while File > Test Archive reads every item. %@ = the archive's name.",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Testing “%@”…"
+          }
+        }
+      }
+    },
+    "Tested the saved file. Unsaved changes aren’t included.": {
+      "comment": "Test Archive result (alert or sheet): under the result when the archive has unsaved changes. The test reads the archive file on disk.",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Tested the saved file. Unsaved changes aren’t included."
+          }
+        }
+      }
+    },
+    "Copy Report": {
+      "comment": "Button of the Test Archive result sheet: copies the whole result as text.",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Copy Report"
+          }
+        }
+      }
+    },
+    "Select in Window": {
+      "comment": "Button of the Test Archive result sheet: closes it and selects the damaged or unchecked items in the archive window.",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Select in Window"
+          }
+        }
+      }
+    },
+    "Enter Password…": {
+      "comment": "Button of the Test Archive result sheet when some items need a password: asks for it, then tests the archive again.",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Enter Password…"
+          }
+        }
+      }
+    },
+    "Check for Updates…": {
+      "comment": "App menu command, right under About, in the app downloaded from GitHub only: checks now for a new version of the app. Used only by KernirMacDirect, the GitHub build with Sparkle updates: keep this key even when a KernirMac (App Store) build marks it stale.",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Check for Updates…"
+          }
+        }
+      }
+    },
+    "Check for updates automatically": {
+      "comment": "Settings > Updates: toggle for the daily check for a new version of the app. Used only by KernirMacDirect, the GitHub build with Sparkle updates: keep this key even when a KernirMac (App Store) build marks it stale.",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Check for updates automatically"
+          }
+        }
+      }
+    },
+    "Checks lutik.io once a day for a new version and sends only the app version. Updates download from GitHub.": {
+      "comment": "Settings > Updates: the line under the “Check for updates automatically” toggle. lutik.io is the app's website and GitHub the site the updates download from: keep both names as they are. Used only by KernirMacDirect, the GitHub build with Sparkle updates: keep this key even when a KernirMac (App Store) build marks it stale.",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Checks lutik.io once a day for a new version and sends only the app version. Updates download from GitHub."
+          }
+        }
+      }
+    },
+    "Updates": {
+      "comment": "Settings: header of the section with the automatic update check. Used only by KernirMacDirect, the GitHub build with Sparkle updates: keep this key even when a KernirMac (App Store) build marks it stale.",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Updates"
+          }
+        }
+      }
+    },
+    "Extract Undamaged Items…": {
+      "comment": "Button of the Test Archive result sheet when some items are damaged: closes it and extracts every item the test read without errors, asking where as Extract… does.",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Extract Undamaged Items…"
+          }
+        }
+      }
+    },
+    "Test “%@” before replacing it?": {
+      "comment": "Alert before a save replaces the original archive. %@ = the archive's name.",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Test “%@” before replacing it?"
+          }
+        }
+      }
+    },
+    "Saving writes the archive again; items in a damaged original that can’t be read would be lost.": {
+      "comment": "Alert before a save replaces the original archive: why to test it first.",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Saving writes the archive again; items in a damaged original that can’t be read would be lost."
+          }
+        }
+      }
+    },
+    "Test and Save": {
+      "comment": "Alert before a save replaces the original archive: the default button. Tests the original, then saves if it has no damage.",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Test and Save"
+          }
+        }
+      }
+    },
+    "Save Without Testing": {
+      "comment": "Alert before a save replaces the original archive: saves at once.",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Save Without Testing"
+          }
+        }
+      }
+    },
+    "Before replacing an archive": {
+      "comment": "Settings: label of the picker for whether a save tests the original archive before writing over it (Ask, Always Test, Never Test).",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Before replacing an archive"
+          }
+        }
+      }
+    },
+    "Ask": {
+      "comment": "Settings > Before replacing an archive: ask whether to test the original before a save replaces it.",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Ask"
+          }
+        }
+      }
+    },
+    "Always Test": {
+      "comment": "Settings > Before replacing an archive: always test the original before a save replaces it.",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Always Test"
+          }
+        }
+      }
+    },
+    "Never Test": {
+      "comment": "Settings > Before replacing an archive: save over the original without testing it.",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Never Test"
           }
         }
       }

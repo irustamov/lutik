@@ -88,11 +88,40 @@ extension ArchiveNestingError: @retroactive LocalizedError {
             String(localized: "This archive's file names are too long or too complex to open.", table: "Shared")
         case .entryCount:
             String(localized: "This archive has too many files to open.", table: "Shared")
+        case .extractedBytes:
+            String(localized: "The item is too large to preview.", table: "Shared")
         }
     }
 
     /// The same text, for the same reason as `ArchiveError.failureReason`.
     public var failureReason: String? { errorDescription }
+}
+
+/// KernirCore's refusal to extract an item for a preview when the volume has too little space available for it.
+extension ArchiveSpaceError: @retroactive LocalizedError {
+    public var errorDescription: String? {
+        String(localized: "There isn't enough free space to preview this item.", table: "Shared")
+    }
+
+    /// The same text, for the same reason as `ArchiveError.failureReason`.
+    public var failureReason: String? { errorDescription }
+
+    public var recoverySuggestion: String? {
+        // ByteCountFormatter's file style writes any positive count as a number ("1 byte" upward); only 0 reads as
+        // "Zero KB", so no shortfall gets the wording without a size.
+        guard shortfall > 0 else {
+            return String(localized: "Free up some space and try again.", table: "Shared")
+        }
+        let size = ByteCountFormatter.string(fromByteCount: shortfall, countStyle: .file)
+        return String(localized: "Free up \(size) and try again.", table: "Shared")
+    }
+
+    /// `needed` - `available`, at least 0; `Int64.max` when that overflows.
+    var shortfall: Int64 {
+        let (difference, overflow) = needed.subtractingReportingOverflow(available)
+        if overflow { return needed > available ? .max : 0 }
+        return max(difference, 0)
+    }
 }
 
 extension ArchiveVolumeError {

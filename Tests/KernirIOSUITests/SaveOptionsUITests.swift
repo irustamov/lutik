@@ -19,7 +19,7 @@ final class SaveOptionsUITests: XCTestCase {
         app.attachScreenshot("New Archive sheet")
 
         // The Advanced disclosure opens and shows the method choice.
-        app.buttons["Advanced"].firstMatch.tap()
+        app.advancedDisclosure.tap()
         XCTAssertTrue(app.pickerRow("Method").waitForExistence(timeout: 5), app.debugDescription)
         app.attachScreenshot("New Archive sheet, Advanced")
 
@@ -65,7 +65,7 @@ final class SaveOptionsUITests: XCTestCase {
         app.chooseFormat("TAR")
         XCTAssertTrue(app.encryptToggle.waitForNonExistence(timeout: 5), app.debugDescription)
         XCTAssertFalse(app.pickerRow("Compression").exists, app.debugDescription)
-        XCTAssertFalse(app.buttons["Advanced"].firstMatch.exists, app.debugDescription)
+        XCTAssertFalse(app.advancedDisclosure.exists, app.debugDescription)
 
         app.chooseFormat("7z")
         XCTAssertTrue(app.encryptToggle.waitForExistence(timeout: 5), app.debugDescription)
@@ -91,7 +91,7 @@ final class SaveOptionsUITests: XCTestCase {
         let app = XCUIApplication()
         app.launchOpening(fixture: "zip/deflate.zip")
         app.waitForArchive(app.row("hello.txt"))
-        app.navigationBars.buttons["BackButton"].firstMatch.tap()
+        app.backButton.tap()
         XCTAssertTrue(app.waitForLaunchBrowserInFront(timeout: 10), app.debugDescription)
 
         // Open question, not a confirmed simulator limit. Only the pick is expected to fail on
@@ -205,9 +205,28 @@ extension XCUIApplication {
         item.tap()
     }
 
-    /// A button on the save options sheet's bar: Cancel, Create or Save.
+    /// The form's Advanced disclosure: a button labelled "Advanced" where there is one (iOS 18+);
+    /// on iOS 17 the row is a cell labelled "Advanced" whose unlabelled chevron button is the
+    /// toggle, looked up inside the options form (the one with the Format picker), not the
+    /// browser behind the sheet.
+    var advancedDisclosure: XCUIElement {
+        let labelled = buttons["Advanced"].firstMatch
+        if labelled.exists { return labelled }
+        let form = descendants(matching: .any)
+            .matching(NSPredicate(format: "elementType == %d OR elementType == %d",
+                                  XCUIElement.ElementType.table.rawValue,
+                                  XCUIElement.ElementType.collectionView.rawValue))
+            .containing(NSPredicate(format: "label BEGINSWITH %@", "Format, "))
+            .firstMatch
+        return form.cells.containing(NSPredicate(format: "label == %@", "Advanced")).buttons.firstMatch
+    }
+
+    /// A button on the save options sheet's bar: Cancel, Create or Save. Only the sheet's own bar
+    /// (titled "New Archive" or "Save a Copy"): an edited archive under the sheet has a Save on
+    /// its bar too, which iOS 17 still lists, first, while the sheet covers it.
     func saveOptionsButton(_ name: String) -> XCUIElement {
-        navigationBars.buttons[name].firstMatch
+        navigationBars.matching(NSPredicate(format: "identifier IN %@", ["New Archive", "Save a Copy"]))
+            .buttons[name].firstMatch
     }
 
     var encryptToggle: XCUIElement { switches["Encrypt with password"].firstMatch }

@@ -121,11 +121,20 @@ final class DocumentBrowserController: UIDocumentBrowserViewController {
     /// The document of the archive presented over the browser, if any.
     var presentedDocument: ArchiveDocument? { documentController?.document as? ArchiveDocument }
 
+    /// The window went to the background: the presented archive hears of it
+    /// (`ArchiveDocumentViewController.windowDidEnterBackground`).
+    func windowDidEnterBackground() {
+        documentController?.windowDidEnterBackground()
+    }
+
     /// The window (`sessionID`'s) is going away: the presented archive's document closes
     /// (`OpenDocuments.close`). The archive's controller leaves UIKit's user-activity registry on
     /// the main thread first, like its document: the close takes the document out of it on a
     /// background queue (`ArchiveDocumentViewController.document`).
+    /// A nested archive (#6) over it goes first, its edits dropped: no one is left to ask.
     func closeForDisconnect(sessionID: String) {
+        documentController?.closeNestedChild(interactive: false)
+        documentController?.cancelWorkForDisconnect()
         guard let document = presentedDocument else { return }
         documentController?.userActivity = nil
         OpenDocuments.close(document, sessionID: sessionID)
@@ -155,8 +164,13 @@ final class DocumentBrowserController: UIDocumentBrowserViewController {
                 flow.presentDropped()
                 return present(documentAt: url, animated: animated)
             }
-            nav.popToRootViewController(animated: false)
-            shown.document = ArchiveDocument(fileURL: url)
+            // A nested archive (#6) over it closes first, asking about unsaved edits; its Cancel
+            // keeps both, and the file doesn't open (the flow still shows the archive).
+            shown.closeNestedChild(interactive: true) { [weak nav, weak shown] in
+                guard let nav, let shown else { return }
+                nav.popToRootViewController(animated: false)
+                shown.document = ArchiveDocument(fileURL: url)
+            }
         case .hold(let dropped):
             logDropped(dropped)
         case .holdUntilTransitionEnds(let dropped):

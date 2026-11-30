@@ -390,7 +390,7 @@ import KernirCore
         let model = makeModel()
         _ = model.rename("docs/a.txt", to: "b.txt")
 
-        let url = try await model.localFileURL(for: "docs/b.txt")
+        let url = try await model.localFileURL(for: "docs/b.txt", purpose: .preview)
 
         #expect(String(decoding: try Data(contentsOf: url), as: UTF8.self) == "docs/a.txt")
     }
@@ -894,7 +894,7 @@ import KernirCore
         defer { model.removeTemporaryFiles() }
         #expect(model.rename("docs", to: "papers") == .success("papers"))
 
-        let url = try await model.localFileURL(for: "papers")
+        let url = try await model.localFileURL(for: "papers", purpose: .preview)
 
         #expect(url.lastPathComponent == "papers")
         #expect(try snapshot(url) == ["a.txt": "docs/a.txt", "c.txt": "docs/c.txt", "sub": "dir",
@@ -1312,7 +1312,7 @@ import KernirCore
         defer { model.removeTemporaryFiles() }
         #expect(model.rename("docs/a.txt", to: "b.txt") == .success("docs/b.txt"))
 
-        let url = try await model.localFileURL(for: "docs/b.txt")
+        let url = try await model.localFileURL(for: "docs/b.txt", purpose: .preview)
 
         #expect(url.lastPathComponent == "b.txt")
         #expect(String(decoding: try Data(contentsOf: url), as: UTF8.self) == "docs/a.txt")
@@ -1357,7 +1357,7 @@ import KernirCore
 
         #expect(model.item(at: "docs/b.txt")?.isPendingAddition == true)
         #expect(model.item(at: "docs/a.txt") == nil)
-        let added = try await model.localFileURL(for: "docs/b.txt")
+        let added = try await model.localFileURL(for: "docs/b.txt", purpose: .preview)
         #expect(String(decoding: try Data(contentsOf: added), as: UTF8.self) == "edited")
     }
 
@@ -1399,7 +1399,7 @@ import KernirCore
 
     /// What `path` holds, dragged out or previewed (FakeReader's files hold their archive path).
     private func contents(of path: String, in model: ArchiveModel) async throws -> String {
-        String(decoding: try Data(contentsOf: try await model.localFileURL(for: path)), as: UTF8.self)
+        String(decoding: try Data(contentsOf: try await model.localFileURL(for: path, purpose: .preview)), as: UTF8.self)
     }
 
     /// Undo and redo of a rename move only the copies that moved with it: a copy of the item that had the new
@@ -1553,7 +1553,7 @@ import KernirCore
         defer { model.removeTemporaryFiles() }
         model.add([own], to: "")
 
-        let url = try await model.localFileURL(for: "Caf\u{e9}.txt")
+        let url = try await model.localFileURL(for: "Caf\u{e9}.txt", purpose: .preview)
 
         #expect(url.path == own.path)
     }
@@ -1979,7 +1979,7 @@ import KernirCore
         model.add([own], to: "")
         #expect(model.rename("old.txt", to: "new.txt") == .success("new.txt"))
 
-        let url = try await model.localFileURL(for: "new.txt")
+        let url = try await model.localFileURL(for: "new.txt", purpose: .preview)
 
         #expect(url.lastPathComponent == "new.txt")
         #expect(String(decoding: try Data(contentsOf: url), as: UTF8.self) == "mine")
@@ -1995,7 +1995,7 @@ import KernirCore
         defer { model.removeTemporaryFiles() }
         #expect(model.rename("docs/a.txt", to: "A.txt") == .success("docs/A.txt"))
 
-        let url = try await model.localFileURL(for: "docs/A.txt")
+        let url = try await model.localFileURL(for: "docs/A.txt", purpose: .preview)
 
         #expect(url.lastPathComponent == "A.txt")
         #expect(try FileManager.default.contentsOfDirectory(atPath: url.deletingLastPathComponent().path) == ["A.txt"])
@@ -2009,13 +2009,13 @@ import KernirCore
         defer { model.removeTemporaryFiles() }
         #expect(model.rename("docs/a.txt", to: "b.txt") == .success("docs/b.txt"))
 
-        let first = try await model.localFileURL(for: "docs/b.txt")
-        #expect(try await model.localFileURL(for: "docs/b.txt") == first)
+        let first = try await model.localFileURL(for: "docs/b.txt", purpose: .preview)
+        #expect(try await model.localFileURL(for: "docs/b.txt", purpose: .preview) == first)
         #expect(model.rename("docs/b.txt", to: "e.txt") == .success("docs/e.txt"))
-        let renamed = try await model.localFileURL(for: "docs/e.txt")
+        let renamed = try await model.localFileURL(for: "docs/e.txt", purpose: .preview)
         #expect(renamed != first && renamed.lastPathComponent == "e.txt")
         model.removeTemporaryFiles()
-        let again = try await model.localFileURL(for: "docs/e.txt")
+        let again = try await model.localFileURL(for: "docs/e.txt", purpose: .preview)
         #expect(again != renamed && FileManager.default.fileExists(atPath: again.path))
     }
 

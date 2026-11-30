@@ -62,6 +62,7 @@
 #include "archive_time_private.h"
 #include "archive_endian.h"
 #include "kernir_7zaes.h" /* Kernir patch 0004 */
+#include "kernir_names.h" /* Kernir patch 0030 */
 
 
 
@@ -1375,8 +1376,9 @@ set_error(struct archive_read *a, int ret)
 		    "Lzma library error: Cannot allocate memory");
 		break;
 	case LZMA_MEMLIMIT_ERROR:
-		archive_set_error(&a->archive, ENOMEM,
-		    "Lzma library error: Out of memory");
+		/* Kernir patch 0026 */
+		archive_set_error(&a->archive, ARCHIVE_ERRNO_FILE_FORMAT,
+		    KERNIR_LZMA_MEMLIMIT_MESSAGE);
 		break;
 	case LZMA_FORMAT_ERROR:
 		archive_set_error(&a->archive,
@@ -1542,6 +1544,7 @@ init_decompression(struct archive_read *a, struct _7zip *zip,
 	{
 		lzma_options_delta delta_opt;
 		lzma_filter filters[LZMA_FILTERS_MAX], *ff;
+		uint64_t memusage; /* Kernir patch 0026 */
 		int fi = 0;
 
 		if (zip->lzstream_valid) {
@@ -1671,6 +1674,16 @@ init_decompression(struct archive_read *a, struct _7zip *zip,
 
 		filters[fi].id = LZMA_VLI_UNKNOWN;
 		filters[fi].options = NULL;
+		/* Kernir patch 0026: lzma_raw_decoder takes no memory
+		 * limit. UINT64_MAX: options liblzma cannot decode. */
+		memusage = lzma_raw_decoder_memusage(filters);
+		if (memusage == UINT64_MAX ||
+		    memusage > kernir_lzma_memlimit_get()) {
+			free(ff->options);
+			set_error(a, memusage == UINT64_MAX ?
+			    LZMA_OPTIONS_ERROR : LZMA_MEMLIMIT_ERROR);
+			return (ARCHIVE_FAILED);
+		}
 		r = lzma_raw_decoder(&(zip->lzstream), filters);
 		free(ff->options);
 		if (r != LZMA_OK) {
@@ -1787,6 +1800,14 @@ init_decompression(struct archive_read *a, struct _7zip *zip,
 		    msize < PPMD7_MIN_MEM_SIZE || msize > PPMD7_MAX_MEM_SIZE) {
 			archive_set_error(&a->archive, ARCHIVE_ERRNO_MISC,
 			    "Malformed PPMd parameter");
+			return (ARCHIVE_FAILED);
+		}
+		/* Kernir patch 0027: the model is allocated whole, and
+		 * upstream took up to 4 GiB from a few header bytes. */
+		if (msize > kernir_lzma_memlimit_get()) {
+			archive_set_error(&a->archive,
+			    ARCHIVE_ERRNO_FILE_FORMAT,
+			    KERNIR_PPMD_MEMLIMIT_MESSAGE);
 			return (ARCHIVE_FAILED);
 		}
 		__archive_ppmd7_functions.Ppmd7_Construct(&zip->ppmd7_context);
@@ -5710,4 +5731,28 @@ seek_compat(struct archive_read *a, int64_t offset, int whence, int compat)
 	}
 
 	return (ret);
+}
+
+/* Kernir patch 0030: the folder of the current header's data. */
+int64_t
+kernir_read_7zip_entry_folder(struct archive *_a)
+{
+	struct archive_read *a = (struct archive_read *)_a;
+	struct _7zip *zip;
+
+	if (_a == NULL || _a->magic != ARCHIVE_READ_MAGIC ||
+	    a->format == NULL ||
+	    a->format->read_header != archive_read_format_7zip_read_header)
+		return (-1);
+	zip = (struct _7zip *)a->format->data;
+	/* Before the first header, and past the last one (read_header
+	 * moves zip->entry one past the array before it returns EOF). */
+	if (zip->entries == NULL || zip->entry == NULL ||
+	    zip->entry < zip->entries ||
+	    (size_t)(zip->entry - zip->entries) >= zip->numFiles)
+		return (-1);
+	/* No data stream: an empty file or a directory (SIZE_MAX). */
+	if (zip->entry->folderIndex >= zip->si.ci.numFolders)
+		return (-1);
+	return ((int64_t)zip->entry->folderIndex);
 }

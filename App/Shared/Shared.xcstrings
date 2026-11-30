@@ -280,6 +280,50 @@
         }
       }
     },
+    "The item is too large to preview.": {
+      "comment": "Error when a preview refuses to extract an item nested in an archive because the item, or the data before it that must be decoded to reach it, is larger than the preview allows (ArchiveNestingError.Limit.extractedBytes).",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "The item is too large to preview."
+          }
+        }
+      }
+    },
+    "There isn't enough free space to preview this item.": {
+      "comment": "Error when a preview refuses to extract an item from an archive because the disk holding the temporary folder has too little free space for it (ArchiveSpaceError).",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "There isn't enough free space to preview this item."
+          }
+        }
+      }
+    },
+    "Free up %@ and try again.": {
+      "comment": "Recovery suggestion under “There isn't enough free space to preview this item.”. %@ = how much more free space the preview needs, as a file size (e.g. “1.2 GB”).",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Free up %@ and try again."
+          }
+        }
+      }
+    },
+    "Free up some space and try again.": {
+      "comment": "Recovery suggestion under “There isn't enough free space to preview this item.” when the missing amount of free space is not known.",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Free up some space and try again."
+          }
+        }
+      }
+    },
     "This archive's file names are too long or too complex to open.": {
       "comment": "Error when Lutik refuses to open an archive whose item paths are too long or use too many combining marks (ArchiveNestingError). Shown as the open alert's message on macOS and in the error view on iOS.",
       "localizations": {
@@ -372,6 +416,126 @@
         }
       }
     },
+    "Calculate": {
+      "comment": "Info, SHA-256 row: button that calculates the checksum.",
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Calculate"
+          }
+        }
+      }
+    },
+    "Cancel Calculation": {
+      "comment": "Info, SHA-256 row: stops the running checksum calculation.",
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Cancel Calculation"
+          }
+        }
+      }
+    },
+    "Calculating SHA-256": {
+      "comment": "Info, SHA-256 row: accessibility label of the progress bar while the checksum is calculated.",
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Calculating SHA-256"
+          }
+        }
+      }
+    },
+    "Copy SHA-256": {
+      "comment": "Info, SHA-256 row: copies the checksum to the clipboard.",
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Copy SHA-256"
+          }
+        }
+      }
+    },
+    "Save the archive to see its checksum": {
+      "comment": "Info, SHA-256 row of an archive that was never saved.",
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Save the archive to see its checksum"
+          }
+        }
+      }
+    },
+    "SHA-256": {
+      "comment": "Info: label of the row showing the archive file's SHA-256 checksum.",
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "SHA-256"
+          }
+        }
+      }
+    },
+    "The archive changed while its checksum was calculated. Try again.": {
+      "comment": "Info, SHA-256 row: the file was modified while it was being hashed.",
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "The archive changed while its checksum was calculated. Try again."
+          }
+        }
+      }
+    },
+    "The checksum can only be calculated for a file.": {
+      "comment": "Info, SHA-256 row: the archive is not a regular file.",
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "The checksum can only be calculated for a file."
+          }
+        }
+      }
+    },
+    "The checksum couldn’t be calculated: %@": {
+      "comment": "Info, SHA-256 row: reading the file failed; the argument is the system's reason.",
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "The checksum couldn’t be calculated: %@"
+          }
+        }
+      }
+    },
+    "The checksum is of the saved file; changes not yet saved aren’t included.": {
+      "comment": "Info, SHA-256 row help: the document has unsaved changes.",
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "The checksum is of the saved file; changes not yet saved aren’t included."
+          }
+        }
+      }
+    },
     "Too long for a ZIP comment.": {
       "comment": "Archive Info: shown under the archive comment field, and when Save is refused, when the edited ZIP comment is longer than 16,000 bytes.",
       "extractionState": "manual",
@@ -449,6 +613,17 @@
           "stringUnit": {
             "state": "translated",
             "value": "Update"
+          }
+        }
+      }
+    },
+    "Update “%@”": {
+      "comment": "Undo action name after a file opened from the archive was saved in another app while the archive was open, and put back into it (Edit > Undo Update “report.docx”). %@ = the file's name.",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Update “%@”"
           }
         }
       }
@@ -1541,6 +1716,391 @@
           "stringUnit": {
             "state": "translated",
             "value": "macOS didn’t make %@ the default app for archives. In Finder, select an archive, choose File > Get Info, pick %@ under “Open with”, then click Change All."
+          }
+        }
+      }
+    },
+    "No problems found in “%@”": {
+      "comment": "Test Archive result (Mac alert/sheet, iOS damage list, Copy Report text): title when every item read without errors. %@ = the archive's file name.",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "No problems found in “%@”"
+          }
+        }
+      }
+    },
+    "“%@” is damaged": {
+      "comment": "Test Archive result (Mac alert/sheet, iOS damage list, Copy Report text): title when at least one item is damaged. %@ = the archive's file name.",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "“%@” is damaged"
+          }
+        }
+      }
+    },
+    "Some items in “%@” couldn’t be checked": {
+      "comment": "Test Archive result (Mac alert/sheet, iOS damage list, Copy Report text): title when nothing is damaged but some items need a password, use unsupported encryption or were never reached. %@ = the archive's file name.",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Some items in “%@” couldn’t be checked"
+          }
+        }
+      }
+    },
+    "%lld items read without errors.": {
+      "comment": "Test Archive result (Mac alert/sheet, iOS damage list, Copy Report text): how many items were checked without a problem. %lld = the number of items.",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%#@n@"
+          },
+          "substitutions": {
+            "n": {
+              "argNum": 1,
+              "formatSpecifier": "lld",
+              "variations": {
+                "plural": {
+                  "one": {
+                    "stringUnit": {
+                      "state": "translated",
+                      "value": "%arg item read without errors."
+                    }
+                  },
+                  "other": {
+                    "stringUnit": {
+                      "state": "translated",
+                      "value": "%arg items read without errors."
+                    }
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "%lld items are damaged.": {
+      "comment": "Test Archive result (Mac alert/sheet, iOS damage list, Copy Report text): how many items are damaged, including the others in their solid block. %lld = the number of items.",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%#@n@"
+          },
+          "substitutions": {
+            "n": {
+              "argNum": 1,
+              "formatSpecifier": "lld",
+              "variations": {
+                "plural": {
+                  "one": {
+                    "stringUnit": {
+                      "state": "translated",
+                      "value": "%arg item is damaged."
+                    }
+                  },
+                  "other": {
+                    "stringUnit": {
+                      "state": "translated",
+                      "value": "%arg items are damaged."
+                    }
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "%lld items couldn’t be decrypted.": {
+      "comment": "Test Archive result (Mac alert/sheet, iOS damage list, Copy Report text): how many items need a password, have the wrong one or use an encryption that isn't supported (not damage). %lld = the number of items.",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%#@n@"
+          },
+          "substitutions": {
+            "n": {
+              "argNum": 1,
+              "formatSpecifier": "lld",
+              "variations": {
+                "plural": {
+                  "one": {
+                    "stringUnit": {
+                      "state": "translated",
+                      "value": "%arg item couldn’t be decrypted."
+                    }
+                  },
+                  "other": {
+                    "stringUnit": {
+                      "state": "translated",
+                      "value": "%arg items couldn’t be decrypted."
+                    }
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "Not checked: %lld items": {
+      "comment": "Test Archive result (Mac alert/sheet, iOS damage list, Copy Report text): items never reached after a fatal error (truncated file, missing part). %lld = the number of items.",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%#@n@"
+          },
+          "substitutions": {
+            "n": {
+              "argNum": 1,
+              "formatSpecifier": "lld",
+              "variations": {
+                "plural": {
+                  "one": {
+                    "stringUnit": {
+                      "state": "translated",
+                      "value": "Not checked: %arg item"
+                    }
+                  },
+                  "other": {
+                    "stringUnit": {
+                      "state": "translated",
+                      "value": "Not checked: %arg items"
+                    }
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "and %lld more in the same block": {
+      "comment": "Test Archive result (Mac alert/sheet, iOS damage list, Copy Report text): under a damaged item: the other items of the same solid block, unreadable because of it. %lld = how many.",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%#@n@"
+          },
+          "substitutions": {
+            "n": {
+              "argNum": 1,
+              "formatSpecifier": "lld",
+              "variations": {
+                "plural": {
+                  "one": {
+                    "stringUnit": {
+                      "state": "translated",
+                      "value": "and %arg more in the same block"
+                    }
+                  },
+                  "other": {
+                    "stringUnit": {
+                      "state": "translated",
+                      "value": "and %arg more in the same block"
+                    }
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "Checksum doesn’t match": {
+      "comment": "Test Archive result (Mac alert/sheet, iOS damage list, Copy Report text): reason next to a damaged item: its data doesn't match the checksum stored in the archive.",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Checksum doesn’t match"
+          }
+        }
+      }
+    },
+    "Data is damaged or incomplete": {
+      "comment": "Test Archive result (Mac alert/sheet, iOS damage list, Copy Report text): reason next to a damaged item: its data couldn't be decoded or ends early.",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Data is damaged or incomplete"
+          }
+        }
+      }
+    },
+    "Wrong password for this item": {
+      "comment": "Test Archive result (Mac alert/sheet, iOS damage list, Copy Report text): reason next to an item the given password doesn't decrypt.",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Wrong password for this item"
+          }
+        }
+      }
+    },
+    "A password is required for this item": {
+      "comment": "Test Archive result (Mac alert/sheet, iOS damage list, Copy Report text): reason next to an encrypted item tested without a password.",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "A password is required for this item"
+          }
+        }
+      }
+    },
+    "Encryption not supported": {
+      "comment": "Test Archive result (Mac alert/sheet, iOS damage list, Copy Report text): reason next to an item encrypted with a scheme the app can't decrypt (e.g. RAR).",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Encryption not supported"
+          }
+        }
+      }
+    },
+    "The item couldn’t be read": {
+      "comment": "Test Archive result (Mac alert/sheet, iOS damage list, Copy Report text): reason next to an item that failed with an unexpected error.",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "The item couldn’t be read"
+          }
+        }
+      }
+    },
+    "%@ checked every item against the checksums stored in the archive.": {
+      "comment": "Test Archive result (Mac alert/sheet, iOS damage list, Copy Report text): coverage line for formats with data checksums (ZIP, 7z, RAR…). %@ = the app's name.",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%@ checked every item against the checksums stored in the archive."
+          }
+        }
+      }
+    },
+    "%@ stores no checksums for file contents. %@ checked that every item can be read.": {
+      "comment": "Test Archive result (Mac alert/sheet, iOS damage list, Copy Report text): coverage line for TAR and compressed TAR (TAR.GZ etc.). First %@ = “TAR” for every TAR variant: the line names only the TAR layer; the outer compression may or may not carry its own checksum. Second %@ = the app's name.",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%@ stores no checksums for file contents. %@ checked that every item can be read."
+          }
+        }
+      }
+    },
+    "“%@” has no checksums for file contents. %@ checked that every item can be read.": {
+      "comment": "Test Archive result (Mac alert/sheet, iOS damage list, Copy Report text): coverage line for a single compressed file (e.g. .xz, .zst) that stores no checksum. First %@ = the archive's file name, second %@ = the app's name.",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "“%@” has no checksums for file contents. %@ checked that every item can be read."
+          }
+        }
+      }
+    },
+    "%@ stores no checksums. %@ checked that every item can be read.": {
+      "comment": "Test Archive result (Mac alert/sheet, iOS damage list, Copy Report text): coverage line for ISO and cpio. First %@ = the format (e.g. “ISO”), second %@ = the app's name.",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%@ stores no checksums. %@ checked that every item can be read."
+          }
+        }
+      }
+    },
+    "%@: %@": {
+      "comment": "Test Archive result (Mac alert/sheet, iOS damage list, Copy Report text): Copy Report text: one failing item. First %@ = the item's path in the archive, second %@ = the reason (e.g. “Checksum doesn’t match”).",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%@: %@"
+          }
+        }
+      }
+    },
+    "%@:": {
+      "comment": "Test Archive result (Mac alert/sheet, iOS damage list, Copy Report text): Copy Report text: heading over the list of same-block paths. %@ = “and 2 more in the same block”.",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%@:"
+          }
+        }
+      }
+    },
+    "Items read with the password you entered can’t be extracted from this window.": {
+      "comment": "Test Archive result sheet: under the disabled Extract Undamaged Items… button after the archive was tested again with a password typed in Enter Password…. The window reads the archive with the password it was opened with (or none).",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Items read with the password you entered can’t be extracted from this window."
+          }
+        }
+      }
+    },
+    "Save or revert the archive, then test it again to extract its undamaged items.": {
+      "comment": "Test Archive result sheet: under the disabled Extract Undamaged Items… button when the archive has unsaved changes. The test read the archive file on disk.",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Save or revert the archive, then test it again to extract its undamaged items."
+          }
+        }
+      }
+    },
+    "Not saved: the original was kept. To keep your changes, use Save a Copy…": {
+      "comment": "iOS, the result sheet of the test a Save ran on the original archive before replacing it: the test found problems, so nothing was saved and the original archive is unchanged. Save a Copy… is the More menu command that writes the edits to a new file.",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Not saved: the original was kept. To keep your changes, use Save a Copy…"
+          }
+        }
+      }
+    },
+    "Not saved: the original was kept. To keep your changes, use Save As…": {
+      "comment": "Mac, the result of the test a Save ran on the original archive before replacing it: the test found problems, so nothing was saved and the original archive is unchanged. Save As… is the File menu command that writes the edits to a new file.",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Not saved: the original was kept. To keep your changes, use Save As…"
+          }
+        }
+      }
+    },
+    "Not saved: the original was kept.": {
+      "comment": "Alert “Couldn't test” after a Save that tests the original archive before replacing it: nothing was saved and the original archive is unchanged.",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Not saved: the original was kept."
           }
         }
       }

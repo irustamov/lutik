@@ -3,13 +3,13 @@ import UIKit
 
 /// The bundled third-party notices (BSD requires libarchive's and zstd's license texts to ship
 /// with the app), shown from the launch browser's info button. The Mac shows the same file in
-/// About > Acknowledgements (AboutCredits).
+/// About > Acknowledgements (AboutCredits). The iOS app has no Sparkle: its notice is left out.
 enum Acknowledgements {
     static var url: URL? { Bundle.main.url(forResource: "THIRD_PARTY_NOTICES", withExtension: "md") }
 
     static func load() -> AttributedString {
         guard let url, let text = try? String(contentsOf: url, encoding: .utf8) else { return AttributedString() }
-        return render(text)
+        return render(ThirdPartyNotices.withoutSparkle(text))
     }
 
     /// Inline-only markdown would turn a fenced block (a license) into one code span and lose its

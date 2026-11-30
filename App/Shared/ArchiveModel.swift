@@ -406,14 +406,20 @@ final class ArchiveModel {
 
     @ObservationIgnored private var pending: [String: PendingEntry] = [:]
     /// The `Kernir-<UUID>` folders `localFileURL(for:)` extracted folders into, until
-    /// `removeTemporaryFiles()`.
-    @ObservationIgnored private var temporaryDirectories: [URL] = []
+    /// `removeTemporaryFiles()`. Readable for tests: one a failed or cancelled `localFileURL(for:purpose:)`
+    /// removed is no longer listed.
+    @ObservationIgnored private(set) var temporaryDirectories: [URL] = []
+    /// Where `makeTemporaryDirectory()` makes its `Kernir-<UUID>` folders. Tests swap it for a folder of
+    /// their own, to see what is left in it.
+    @ObservationIgnored var temporaryDirectoryParent = FileManager.default.temporaryDirectory
     /// Renamed files `localFileURL(for:)` extracted into `temporaryDirectories`, so a second preview of one
     /// reuses it.
     @ObservationIgnored private var renamedExtractions: [RenamedExtraction: URL] = [:]
     /// The copies `copyForOpening(_:checking:)` handed out. The document's: a model that replaces this one
     /// gets the same, and only the document's close deletes them.
     let openedFiles: OpenedFiles
+    /// Set by `retire()`: another model took this one's place in the window (Revert to Saved).
+    @ObservationIgnored private(set) var isRetired = false
     /// NFC path -> path as spelled in the source archive (the first spelling seen).
     @ObservationIgnored private var sourcePaths: [String: String] = [:]
     /// NFC path -> path as the tree spells it, where that differs from `sourcePaths`: below a
@@ -512,12 +518,13 @@ final class ArchiveModel {
                                 comment: "Undo action name after adding files to the archive (Edit > Undo Add)."))
     }
 
-    private func add(_ urls: [URL], to directory: String, actionName: String) {
+    /// `asOwnStep`: an undo step of its own (`registerUndo`), as an Update of a watched copy is.
+    private func add(_ urls: [URL], to directory: String, actionName: String, asOwnStep: Bool = false) {
         guard isEditable else { return }
         let directory = Self.normalizedDirectory(directory)
         guard !hasFileAtOrAbove(directory) else { return }
         let destination = archiveSpelling(of: directory)
-        edit(actionName: actionName) { state in
+        edit(actionName: actionName, asOwnStep: asOwnStep) { state in
             for url in urls where !Self.isIgnored(url) {
                 let path = Self.join(directory, Self.nfc(url.lastPathComponent))
                 let entries = Self.pendingEntries(for: url, at: path)
@@ -546,21 +553,48 @@ final class ArchiveModel {
         }
     }
 
-    /// A disk URL for dragging out or previewing: the file itself for pending additions (a clone
-    /// under its new name for a renamed one), otherwise an extracted copy in a temporary location, with no
-    /// symlink in it that leads out of the item (`ExportLinkSweep`).
-    func localFileURL(for path: String) async throws -> URL {
+    /// What `localFileURL(for:purpose:)`'s URL is for: who may get the user's own added file.
+    enum LocalFilePurpose {
+        /// Read in this process only (the Mac's preview, or a copy made from it: a nested open, Open With's): a
+        /// pending addition may come as the user's own file. Not iOS's Quick Look preview, whose Share hands its
+        /// file to other apps: that takes `.handOver` (`ScreenState.previewPurpose`).
+        case preview
+        /// Given to another app or process (a drag out, iOS), which may move or delete what it gets (a move
+        /// drop, the Trash): a pending addition always comes as a swept copy, never the user's own file.
+        case handOver
+    }
+
+    /// A disk URL for previewing, or for handing to another app or process: the file itself for pending
+    /// additions (a clone under its new name for a renamed one), otherwise an extracted copy in a temporary
+    /// location, with no symlink in it that leads out of the item (`ExportLinkSweep`). For `.handOver` a pending
+    /// addition always comes as a clone in a fresh temporary folder, swept as an extraction is, never the user's
+    /// own file. A new caller that hands the URL to anything outside the process must pass `.handOver`. A clone
+    /// or extraction that fails, or whose task is cancelled (`CancellationError`), leaves no folder behind.
+    func localFileURL(for path: String, purpose: LocalFilePurpose) async throws -> URL {
         guard let item = item(at: path) else { throw ArchiveError.entryNotFound(path) }
         let name = ArchiveEntry.name(of: item.path)
         if let entry = pending[item.path], !item.isDirectory || !hasAdditions(inside: item.path) {
             // A renamed addition is shown under its new name, never as the user's file under its own.
             // Pending paths name added files by their NFC names (`add`), whatever spelling they have on disk.
-            if Self.isSameSpelling(Self.nfc(entry.url.lastPathComponent), name) { return entry.url }
+            if purpose == .preview, Self.isSameSpelling(Self.nfc(entry.url.lastPathComponent), name) { return entry.url }
             let directory = try makeTemporaryDirectory()
             let clone = directory.appendingPathComponent(name, isDirectory: item.isDirectory)
-            try await Task.detached(priority: Task.currentPriority) { [source = entry.url] in
-                try FileManager.default.copyItem(at: source, to: clone)
-            }.value
+            do {
+                // A copy that fails partway (a full disk) or is cancelled goes with its folder.
+                try await Task.detached(priority: Task.currentPriority) { [source = entry.url] in
+                    try FileManager.default.copyItem(at: source, to: clone)
+                }.value
+                if Task.isCancelled { throw CancellationError() }
+                if purpose == .handOver {
+                    let kept = try await Task.detached(priority: Task.currentPriority) {
+                        try ExportLinkSweep.sanitize([clone])
+                    }.value
+                    guard !kept.isEmpty else { throw ExportedLinksError(names: [name]) }
+                }
+            } catch {
+                discardTemporaryDirectory(directory)
+                throw error
+            }
             return clone
         }
         // A renamed file comes out under its new name below, never as the reader's file under its old one.
@@ -579,18 +613,19 @@ final class ArchiveModel {
         let directory = try makeTemporaryDirectory()
         // A fresh folder of our own: nothing to collide with, so no staging.
         let local = directory.appendingPathComponent(item.path, isDirectory: item.isDirectory)
+        // An extraction that fails or is cancelled partway, or a sweep that leaves nothing, goes with its folder.
         do {
-            try await Self.run(plan(for: [item]), reader: reader, in: directory, fileSystem: extractionFileSystem,
-                               progress: nil)
-        } catch let refused as ExtractionContainmentError {
-            // Named for the item dragged out or previewed, not the hidden temporary folder.
-            throw ExtractionContainmentError(name: refused.name, destination: local)
-        }
-        // Before any app gets the URL: no link out of the item (`ExportLinkSweep`), off the main actor. A
-        // renamed link entry is removed, then comes back as the reader's file it leads to inside the archive,
-        // as an unrenamed one does (`extractToTemporaryFile`), copied under its new name. One the reader can't
-        // serve (it leads out, or to no entry) fails as a link, as an unrenamed folder's link item does.
-        do {
+            do {
+                try await Self.run(plan(for: [item]), reader: reader, in: directory,
+                                   fileSystem: extractionFileSystem, progress: nil)
+            } catch let refused as ExtractionContainmentError {
+                // Named for the item dragged out or previewed, not the hidden temporary folder.
+                throw ExtractionContainmentError(name: refused.name, destination: local)
+            }
+            // Before any app gets the URL: no link out of the item (`ExportLinkSweep`), off the main actor. A
+            // renamed link entry is removed, then comes back as the reader's file it leads to inside the archive,
+            // as an unrenamed one does (`extractToTemporaryFile`), copied under its new name. One the reader can't
+            // serve (it leads out, or to no entry) fails as a link, as an unrenamed folder's link item does.
             let kept = try await Task.detached(priority: Task.currentPriority) {
                 try ExportLinkSweep.sanitize([local])
             }.value
@@ -608,7 +643,7 @@ final class ArchiveModel {
             }
         } catch {
             // An archive's 0555 or 0000 folder in it goes too.
-            try? ExclusiveCopy.removeItem(at: directory)
+            discardTemporaryDirectory(directory)
             throw error
         }
         if isRenamedFile { renamedExtractions[key] = local }
@@ -625,11 +660,19 @@ final class ArchiveModel {
 
     /// A fresh `Kernir-<UUID>` folder of `temporaryDirectories`.
     private func makeTemporaryDirectory() throws -> URL {
-        let directory = FileManager.default.temporaryDirectory
+        let directory = temporaryDirectoryParent
             .appendingPathComponent("Kernir-\(UUID().uuidString)", isDirectory: true)
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
         temporaryDirectories.append(directory)
         return directory
+    }
+
+    /// Removes a `makeTemporaryDirectory()` folder a failed or cancelled `localFileURL(for:purpose:)` leaves,
+    /// with everything in it, and no longer lists it in `temporaryDirectories`. One that won't go stays
+    /// listed, so `removeTemporaryFiles()` tries again.
+    private func discardTemporaryDirectory(_ directory: URL) {
+        guard (try? ExclusiveCopy.removeItem(at: directory)) != nil else { return }
+        temporaryDirectories.removeAll { $0 == directory }
     }
 
     /// Deletes the temporary folders `localFileURL(for:)` extracted folders into. Call when the
@@ -663,7 +706,7 @@ final class ArchiveModel {
         let name = ArchiveEntry.name(of: item.path)
         // Tracked before the extraction: a rename, or its undo or redo, meanwhile moves the copy too.
         let url = try await openedFiles.copy(named: name, path: item.path, item: identity, asOf: saves) {
-            let local = try await self.localFileURL(for: item.path)
+            let local = try await self.localFileURL(for: item.path, purpose: .preview)
             try check(local)
             return local
         }
@@ -700,12 +743,24 @@ final class ArchiveModel {
     /// the snapshot added), so a later change updates it without asking, also after the Update is
     /// undone, while a different item that later takes the path is asked about. What goes in is a snapshot of the
     /// file (`OpenedFiles.snapshot(of:named:)`), never the file the other app may still be writing,
-    /// and what the snapshot holds is then seen. False when nothing went in, and
+    /// and what the snapshot holds is then seen. True, with no step, when what the snapshot holds is already
+    /// in or seen: another Update put these bytes in since `reported` was found (the watch while the archive
+    /// is open), or they are the bytes the watch last put in or saw (`OpenedFiles.baseline(of:)`), with a
+    /// newer date; they are then seen. False when nothing went in, and
     /// the file is still reported: an archive Lutik can't write, a file where the item's folder
     /// was, a name taken without an answer (also while the snapshot was made), a copy gone or
     /// changing too fast to snapshot, the document closed or the task cancelled.
     @discardableResult
     func update(from reported: OpenedFile, ifNameIsTaken resolution: UpdateConflictResolution? = nil) async -> Bool {
+        await update(from: reported, ifNameIsTaken: resolution, isWatchedChange: false,
+                     actionName: String(localized: "Update", table: "Shared",
+                                        comment: "Undo action name after a file opened from the archive and changed in another app was put back into the archive (Edit > Undo Update)."))
+    }
+
+    /// `update(from:ifNameIsTaken:)`, named `actionName`. `isWatchedChange` (`applyWatchedChange`): only into
+    /// its own item, still there, also once the snapshot is made, and as an undo step of its own.
+    private func update(from reported: OpenedFile, ifNameIsTaken resolution: UpdateConflictResolution?,
+                        isWatchedChange: Bool, actionName: String) async -> Bool {
         // Where the file goes back in now: a rename since it was reported, or while its snapshot is made, moved it.
         // After a rename during the snapshot, it is made again under the name the file has
         // then; a second such rename puts nothing in.
@@ -723,16 +778,38 @@ final class ArchiveModel {
             }
             // Nothing replaced unasked: the path holds the file's own item, is free, or Replace was chosen.
             func mayGoIn() -> Bool {
-                resolution == .replace || item(at: path) == nil
-                    || (path == file.path && isItsItem(file, at: path))
+                let isItsOwn = path == file.path && isItsItem(file, at: path)
+                // The watch never brings back an item deleted meanwhile, nor replaces another.
+                if isWatchedChange { return isItsOwn }
+                return resolution == .replace || item(at: path) == nil || isItsOwn
             }
             let name = ArchiveEntry.name(of: path)
             guard isEditable, !hasFileAtOrAbove(Self.normalizedDirectory(directory)), mayGoIn(),
                   let snapshot = try? await openedFiles.snapshot(of: file, named: name) else { return false }
+            // Replaced while the snapshot was made (Revert to Saved): nothing goes into a model no window shows,
+            // nor onto the window's undo stack. The copy stays unseen: its next change, or the close review, has it.
+            // A save that began meanwhile adopts the written archive with no pending edits: the watch's change waits
+            // for it (`OpenedFiles.holdChange(of:)`) and is put in after it.
+            if isRetired || (isWatchedChange && openedFiles.isHoldingChanges) {
+                openedFiles.discardSnapshot(snapshot.url)
+                if !isRetired { openedFiles.holdChange(of: file.url) }
+                return false
+            }
             let now = openedFiles.current(reported)
             guard now.path.unicodeScalars.elementsEqual(file.path.unicodeScalars) else {
                 openedFiles.discardSnapshot(snapshot.url)
                 continue
+            }
+            // These bytes went in, or were seen, since they were reported, by the other Update (the watch while
+            // the archive is open, or the close review), or they are what the watch last put in or saw: the same
+            // bytes again would be a second, identical step. Not bytes an Update Revert took back put in: this
+            // model doesn't have them (`OpenedFiles.isBaselineInModel(_:)`).
+            if openedFiles.isSeen(snapshot.seen)
+                || (snapshot.digest != nil && openedFiles.isBaselineInModel(file.url)
+                    && snapshot.digest == openedFiles.baseline(of: file.url)?.digest) {
+                openedFiles.markSeen(snapshot.seen, digest: snapshot.digest)
+                openedFiles.discardSnapshot(snapshot.url)
+                return true
             }
             // A save while the snapshot was made gave the file its items anew (`rebaseItems`): those count.
             file.itsItems = now.itsItems
@@ -742,8 +819,7 @@ final class ArchiveModel {
                 return false
             }
             let before = editState
-            add([snapshot.url], to: directory, actionName: String(localized: "Update", table: "Shared",
-                                comment: "Undo action name after a file opened from the archive and changed in another app was put back into the archive (Edit > Undo Update)."))
+            add([snapshot.url], to: directory, actionName: actionName, asOwnStep: isWatchedChange)
             // Only once it went in: a refused add leaves the copy to be asked about again, without its snapshot.
             guard editState != before else {
                 openedFiles.discardSnapshot(snapshot.url)
@@ -753,10 +829,218 @@ final class ArchiveModel {
             seen.path = path
             // In place, the items it stood for stay its own, so an undone Update goes back in unasked.
             seen.itsItems = (path == file.path ? file.itsItems : []) + [identity(at: path)].compactMap { $0 }
-            openedFiles.markUpdated(seen)
+            openedFiles.markUpdated(seen, digest: snapshot.digest)
             return true
         }
         return false
+    }
+
+    /// Puts in a change another app saved to a copy while the archive is open (`OpenedFiles.watch`), as one
+    /// undo step "Update “name”" with a snapshot of its own, so undo brings back what was there before. Only
+    /// a writable archive, and only into the copy's own item, still there (`isItsItem`): never a different
+    /// item (`wouldReplace(_:)`), nor one deleted meanwhile, brought back. What isn't put in is left to the
+    /// close review. False then. The step is one of its own, also when other edits are made in the same
+    /// run-loop pass after it (`registerUndo`).
+    func applyWatchedChange(_ file: OpenedFile) async -> Bool {
+        let current = openedFiles.current(file)
+        guard !isRetired, isEditable, isItsItem(current, at: current.path) else { return false }
+        let name = ArchiveEntry.name(of: current.path)
+        let applied = await update(from: file, ifNameIsTaken: nil, isWatchedChange: true,
+                                   actionName: String(localized: "Update “\(name)”", table: "Shared",
+                                                      comment: "Undo action name after a file opened from the archive was saved in another app while the archive was open, and put back into it (Edit > Undo Update “report.docx”). %@ = the file's name."))
+        if applied { openedFiles.noteWatchedUpdate() }
+        return applied
+    }
+
+    /// Puts in an edit made in the preview (iOS Quick Look's Markup or trim) to the file at `path`, `edited`
+    /// being the edited copy Quick Look made, as one undo step "Update “name”" of its own, at that item's
+    /// place. What goes in is a snapshot of `edited` named as the item (`OpenedFiles.snapshot(of:named:)`,
+    /// kept until the document closes), never the previewed file itself: that can be the reader's cache or
+    /// the user's own added file (Q2). Returns the snapshot, the item's file from then on; nil, with nothing
+    /// changed, for an archive Lutik can't write (a read-only format keeps its preview read-only, so this
+    /// isn't reached), a folder or no item at `path`, a snapshot that couldn't be made, a different item at
+    /// `path` once it was made, a replaced model, or `mayGoIn` false once it was made (a save began meanwhile).
+    func updateFromPreview(_ path: String, edited: URL, mayGoIn: @MainActor () -> Bool = { true }) async -> URL? {
+        guard !isRetired, isEditable, let item = item(at: path), !item.isDirectory,
+              let identity = identity(at: item.path) else { return nil }
+        let name = ArchiveEntry.name(of: item.path)
+        guard let snapshot = try? await openedFiles.snapshot(of: OpenedFile(path: item.path, url: edited), named: name)
+        else { return nil }
+        // The archive can change while the snapshot is made: only into the item that was previewed.
+        guard !isRetired, isEditable, mayGoIn(), self.identity(at: item.path) == identity else {
+            openedFiles.discardSnapshot(snapshot.url)
+            return nil
+        }
+        let before = editState
+        add([snapshot.url], to: Self.parentPath(of: item.path),
+            actionName: String(localized: "Update “\(name)”", table: "Shared",
+                               comment: "Undo action name after a file opened from the archive was saved in another app while the archive was open, and put back into it (Edit > Undo Update “report.docx”). %@ = the file's name."),
+            asOwnStep: true)
+        guard editState != before else {
+            openedFiles.discardSnapshot(snapshot.url)
+            return nil
+        }
+        return snapshot.url
+    }
+
+    /// A change another app saved to a copy of a read-only archive's item (`holdWatchedChange(_:)`): it can't go
+    /// into the archive, so it waits as a snapshot for a save as a writable format (Save As), which writes it at
+    /// the item's place (`saveChanges(as:)`).
+    struct HeldUpdate {
+        /// The watched copy the change was saved to.
+        let copy: URL
+        /// The snapshot of the copy's bytes, named as the item, that the save puts in.
+        let snapshot: URL
+        /// The copy as the snapshot saw it: what a save that wrote it takes as put in.
+        let seen: OpenedFile
+        /// SHA-256 of the snapshot's bytes, nil when unknown.
+        let digest: Data?
+        /// The copy's modification date when these bytes were first held: what the latest-wins compare between
+        /// copies of the item goes by. The same bytes saved again (a touch) refresh `seen`, not this.
+        let modified: Date?
+    }
+
+    /// What `holdWatchedChange(_:)` did with a change.
+    enum WatchedChangeHold: Equatable {
+        /// Held for Save As.
+        case held
+        /// The archive turned writable while the snapshot was made: it went in as an Update after all
+        /// (`applyWatchedChange(_:)`), its result attached.
+        case updated(Bool)
+        /// Neither: left to the close review, or to the save in flight.
+        case notHeld
+    }
+
+    /// The changes held for Save As, one per item, the latest of each (`holdWatchedChange(_:)`). The opened files
+    /// know which copies are held, and with what bytes (`OpenedFiles.noteHeldForSaveAs`), so a copy back to the
+    /// bytes it was made with still reaches `holdWatchedChange(_:)`, which lets its held change go.
+    @ObservationIgnored private(set) var heldUpdates: [HeldUpdate] = [] {
+        didSet {
+            for held in oldValue where !heldUpdates.contains(where: { $0.copy == held.copy }) {
+                openedFiles.noteHeldForSaveAs(held.copy, digest: nil, held: false)
+            }
+            for held in heldUpdates { openedFiles.noteHeldForSaveAs(held.copy, digest: held.digest) }
+        }
+    }
+
+    /// Keeps a change another app saved to a copy of a read-only archive's item (RAR, ISO, a split set…) as a
+    /// held update for Save As (`HeldUpdate`): no edit, no undo step, so a plain Save never tries to write it.
+    /// A later change of the same copy replaces it; the same bytes again are left as they are. So does a change
+    /// of another copy of the same item (opened twice): the latest, by date, wins, so a save writes one addition
+    /// per item, and the other copy's superseded bytes count as seen.
+    /// The copy stays unseen, so the close review still offers it. `.notHeld` when nothing was held: a writable
+    /// archive (its changes go in, `applyWatchedChange`), a retired model, an item no longer the copy's own, a
+    /// snapshot that couldn't be made, or a save in flight (the change waits for it, `OpenedFiles.holdChange(of:)`).
+    /// Nor when the change is dated before the one held for another copy of the item: it loses, left unseen to
+    /// the close review. Nor when the copy is back to the bytes it was last seen or put in with (the held change
+    /// undone): a change held for it goes, and the copy counts as seen.
+    /// An archive that turned writable while the snapshot was made (a Save As as ZIP) takes the change as an
+    /// Update instead (`.updated`).
+    @discardableResult
+    func holdWatchedChange(_ file: OpenedFile) async -> WatchedChangeHold {
+        let current = openedFiles.current(file)
+        guard !isRetired, !isEditable, isItsItem(current, at: current.path),
+              let snapshot = try? await openedFiles.snapshot(of: current, named: ArchiveEntry.name(of: current.path))
+        else { return .notHeld }
+        if isRetired || isEditable || openedFiles.isHoldingChanges {
+            openedFiles.discardSnapshot(snapshot.url)
+            if isRetired { return .notHeld }
+            if isEditable { return .updated(await applyWatchedChange(file)) }
+            openedFiles.holdChange(of: current.url)
+            return .notHeld
+        }
+        if let index = heldUpdates.firstIndex(where: { $0.copy == current.url }),
+           snapshot.digest != nil, heldUpdates[index].digest == snapshot.digest {
+            // The same bytes, saved again: the copy as it is now is what a save that writes them takes as put in.
+            let held = heldUpdates[index]
+            openedFiles.discardSnapshot(snapshot.url)
+            heldUpdates[index] = HeldUpdate(copy: held.copy, snapshot: held.snapshot, seen: snapshot.seen,
+                                            digest: held.digest, modified: held.modified)
+            return .held
+        }
+        // Back to the bytes the copy was last seen or put in with: the held change was undone. Not bytes an
+        // Update Revert took back, which stay for the close review.
+        if let digest = snapshot.digest, openedFiles.isBaselineInModel(current.url),
+           openedFiles.baseline(of: current.url)?.digest == digest {
+            openedFiles.discardSnapshot(snapshot.url)
+            discardHeldUpdate(of: current.url)
+            openedFiles.markSeen(snapshot.seen, digest: digest)
+            return .notHeld
+        }
+        // The item's path now: a rename may have moved it while the snapshot was made.
+        let path = Self.nfc(openedFiles.current(file).path)
+        let replaced = heldUpdates.filter { $0.copy == current.url || heldPath(of: $0) == path }
+        // The latest wins by date, not by which snapshot was made first.
+        if replaced.contains(where: {
+            $0.copy != current.url && Self.isLater($0.modified, than: snapshot.seen.modified)
+        }) {
+            openedFiles.discardSnapshot(snapshot.url)
+            return .notHeld
+        }
+        for held in replaced {
+            openedFiles.discardSnapshot(held.snapshot)
+            // Another copy of the item: its superseded bytes are taken as seen, so the close review doesn't offer
+            // them as an Update over this later change. A later change of that copy is held (and wins) as usual.
+            // Never back to an earlier date than the copy was seen with since.
+            if held.copy != current.url, let tracked = openedFiles.files.first(where: { $0.url == held.copy }),
+               !Self.isLater(tracked.modified, than: held.seen.modified) {
+                openedFiles.markSeen(openedFiles.current(held.seen), digest: held.digest)
+            }
+        }
+        let replacedCopies = Set(replaced.map(\.copy))
+        heldUpdates.removeAll { replacedCopies.contains($0.copy) }
+        heldUpdates.append(HeldUpdate(copy: current.url, snapshot: snapshot.url, seen: snapshot.seen,
+                                      digest: snapshot.digest, modified: snapshot.seen.modified))
+        return .held
+    }
+
+    /// True when both dates are known and `date` is after `other`.
+    private static func isLater(_ date: Date?, than other: Date?) -> Bool {
+        guard let date, let other else { return false }
+        return date > other
+    }
+
+    /// The NFC archive path `held` goes in at now: its copy's item's, after any rename since it was held
+    /// (View > Text Encoding, `renamePaths`).
+    private func heldPath(of held: HeldUpdate) -> String {
+        Self.nfc(openedFiles.current(held.seen).path)
+    }
+
+    /// The user let the change held for `copy` go (Don't Update in the close review): a later Save As doesn't
+    /// write it, and its snapshot goes. No-op when nothing is held for `copy`.
+    func discardHeldUpdate(of copy: URL) {
+        guard let index = heldUpdates.firstIndex(where: { $0.copy == copy }) else { return }
+        openedFiles.discardSnapshot(heldUpdates[index].snapshot)
+        heldUpdates.remove(at: index)
+    }
+
+    /// Whether a change of `copy` is held for Save As (`holdWatchedChange(_:)`).
+    func hasHeldUpdate(of copy: URL) -> Bool {
+        heldUpdates.contains { $0.copy == copy }
+    }
+
+    /// Another model takes this one's place in the window (Revert to Saved, or none after a failed reopen): an
+    /// Update still making its snapshot then puts nothing in here (`update(from:ifNameIsTaken:)`). Held updates
+    /// not handed on (`takeHeldUpdates(from:)`) go with their snapshots; their copies stay unseen, so the close
+    /// review still offers them.
+    func retire() {
+        isRetired = true
+        for held in heldUpdates { openedFiles.discardSnapshot(held.snapshot) }
+        heldUpdates = []
+    }
+
+    /// Takes over the updates `replaced` held for Save As (Revert to Saved reads the same read-only archive
+    /// again): a later Save As still writes them. A writable model can't hold them (its plain Save would write
+    /// them), so their snapshots go, and the copies, still unseen, are left to the close review.
+    func takeHeldUpdates(from replaced: ArchiveModel) {
+        guard replaced !== self else { return }
+        let taken = replaced.heldUpdates
+        replaced.heldUpdates = []
+        guard !isEditable, !isRetired else {
+            for held in taken { openedFiles.discardSnapshot(held.snapshot) }
+            return
+        }
+        heldUpdates += taken
     }
 
     /// Takes the size and modification date `file` was reported with as seen, so it is reported
@@ -944,13 +1228,17 @@ final class ArchiveModel {
     /// saved item from then on; the others stand for none, so Update asks. `renamed` maps old NFC
     /// paths to the paths the new archive lists the same entries at (`reopen(nameEncoding:)`): an
     /// opened file follows its item, or its folder, to the new name.
-    func didSave(reader: any ArchiveReading, renamed: [String: String] = [:]) {
+    ///
+    /// `wroteHeld`: the save wrote the changes held for Save As (`saveChanges(as:)` for a writable format): each
+    /// copy's snapshot is then what was put in and saved, and the held updates go. Otherwise they stay held.
+    func didSave(reader: any ArchiveReading, renamed: [String: String] = [:], wroteHeld: Bool = false) {
         snapshotGeneration += 1
         infoFileSize = nil
         commentTypingBase = nil
         // Before `pending` goes: an opened file whose item was saved stands for the saved item now,
         // as the new archive has it, and one whose item had gone or been replaced stands for none.
-        let saved = Set(openedFiles.files.filter { isItsItem($0, at: $0.path) }.map(\.url))
+        var saved = Set(openedFiles.files.filter { isItsItem($0, at: $0.path) }.map(\.url))
+        if wroteHeld { saveHeldUpdates(into: &saved) }
         self.reader = reader
         format = reader.format
         changes = ArchiveChangeSet()
@@ -963,6 +1251,38 @@ final class ArchiveModel {
         }
         openedFiles.rebaseItems { saved.contains($0.url) ? [identity(at: $0.path)].compactMap { $0 } : [] }
         undoManager?.removeAllActions()
+    }
+
+    /// The held updates a save just wrote (`didSave(reader:renamed:wroteHeld:)`): each copy takes its snapshot's
+    /// bytes as put in (before `noteArchiveSaved`, which makes that saved) and stands for its saved item; the
+    /// snapshots go. A copy closed meanwhile is left.
+    private func saveHeldUpdates(into saved: inout Set<URL>) {
+        for held in heldUpdates {
+            if openedFiles.files.contains(where: { $0.url == held.copy }) {
+                openedFiles.markUpdated(openedFiles.current(held.seen), digest: held.digest)
+                saved.insert(held.copy)
+            }
+            openedFiles.discardSnapshot(held.snapshot)
+        }
+        heldUpdates = []
+    }
+
+    /// A save wrote the held updates, but its file couldn't be read again (the Mac's failed reopen): what they
+    /// hold is in the file, so the copies take it as saved, and the snapshots go.
+    func noteHeldUpdatesSaved() {
+        var saved = Set<URL>()
+        saveHeldUpdates(into: &saved)
+    }
+
+    /// A split save wrote the held updates whose snapshots are `snapshots` into a set of its own, while the
+    /// document stays on the read-only original: each copy still open takes its snapshot's bytes as seen, so the
+    /// close review doesn't ask about an edit already saved. They stay held: a later Save As still writes them.
+    /// One held since (a newer change of the copy, not in the set) is left to be asked about.
+    func noteHeldUpdatesWritten(_ snapshots: Set<URL>) {
+        for held in heldUpdates where snapshots.contains(held.snapshot)
+            && openedFiles.files.contains(where: { $0.url == held.copy }) {
+            openedFiles.markSeen(openedFiles.current(held.seen), digest: held.digest)
+        }
     }
 
     /// `path` as `renamed` renames it: an entry's own new path, else its folder's (recursively)
@@ -1552,9 +1872,21 @@ final class ArchiveModel {
 
     /// The changes a save as `format` writes: `changes`, but with the comment kept (`.keep`) for a format that
     /// has none, where the engine would throw for `.set`. Converting drops the source's comment the same way.
+    /// A writable `format` also writes the changes held for Save As (`heldUpdates`), each at its item's place.
     func saveChanges(as format: ArchiveFormat?) -> ArchiveChangeSet {
         var changes = changes
         if !ArchiveCommentText.supportsComments(format) { changes.comment = .keep }
+        if format?.isWritable == true {
+            // The item's place now, folder and name: View > Text Encoding may have renamed either since the change
+            // was held (the snapshot keeps the name it had then).
+            changes.additions += heldUpdates.map {
+                let path = openedFiles.current($0.seen).path
+                let directory = Self.parentPath(of: path)
+                return ArchiveChangeSet.Addition(sourceURL: $0.snapshot,
+                                                 destinationDirectory: archiveSpelling(of: Self.normalizedDirectory(directory)),
+                                                 archiveName: Self.archiveName(ArchiveEntry.name(of: path), for: $0.snapshot))
+            }
+        }
         return changes
     }
 
@@ -1606,7 +1938,7 @@ final class ArchiveModel {
     /// (its changes leave `removedPaths` and `renamedPaths` alone): what stages files on disk, so a refused edit
     /// leaves none behind.
     @discardableResult
-    private func edit(actionName: String, moving moves: [(from: String, to: String)] = [],
+    private func edit(actionName: String, asOwnStep: Bool = false, moving moves: [(from: String, to: String)] = [],
                       _ mutate: (inout EditState) -> Void,
                       finishing: (inout EditState) -> Void = { _ in }) -> MoveProblem? {
         // Any edit ends the comment typing; `setComment` opens it again after its own.
@@ -1639,7 +1971,7 @@ final class ArchiveModel {
         let undo = moves.map { moved -> CopiesMove in
             (moved.to, moved.from, openedFiles.renameItems(from: moved.from, to: moved.to))
         }
-        registerUndo(restoring: old, actionName: actionName, moving: undo)
+        registerUndo(restoring: old, actionName: actionName, moving: undo, asOwnStep: asOwnStep)
         return nil
     }
 
@@ -1688,8 +2020,24 @@ final class ArchiveModel {
         if treeChanged { rebuild() }
     }
 
-    private func registerUndo(restoring state: EditState, actionName: String, moving moved: [CopiesMove] = []) {
+    /// `asOwnStep`: in a group of its own when none is open, rather than in the run-loop pass's automatic one
+    /// (`groupsByEvent`), which would merge it with later edits in that pass. A group opened by hand at level 0
+    /// would open the automatic one first, so the automatic grouping is off meanwhile. Known gap: an edit made
+    /// earlier in the same pass has the automatic group open already, and the step joins it.
+    private func registerUndo(restoring state: EditState, actionName: String, moving moved: [CopiesMove] = [],
+                              asOwnStep: Bool = false) {
         guard let undoManager else { return }
+        if asOwnStep, undoManager.groupingLevel == 0 {
+            let groupsByEvent = undoManager.groupsByEvent
+            undoManager.groupsByEvent = false
+            undoManager.beginUndoGrouping()
+            defer {
+                undoManager.endUndoGrouping()
+                undoManager.groupsByEvent = groupsByEvent
+            }
+            registerUndo(restoring: state, actionName: actionName, moving: moved)
+            return
+        }
         undoManager.registerUndo(withTarget: self) { model in
             model.restore(state, actionName: actionName, moving: moved)
         }

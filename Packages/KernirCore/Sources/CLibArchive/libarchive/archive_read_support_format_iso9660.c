@@ -1388,6 +1388,11 @@ archive_read_format_iso9660_read_header(struct archive_read *a,
 	file = NULL;/* Eliminate a warning. */
 	/* Get the next entry that appears after the current offset. */
 	r = next_entry_seek(a, iso9660, &file);
+	/* Kernir patch 0028: after the last entry, read a filtered stream to
+	 * its end so the filter checks its trailer; a plain image stops. */
+	if (r == ARCHIVE_EOF &&
+	    __archive_read_kernir_drain_filters(a) != ARCHIVE_OK)
+		return (ARCHIVE_FATAL);
 	if (r != ARCHIVE_OK)
 		return (r);
 
