@@ -1,0 +1,116 @@
+{
+  "sourceLanguage": "en",
+  "strings": {
+    "Check an archive with ${applicationName}": {
+      "comment": "Spoken or typed phrase that runs the Test Archive App Shortcut from Siri or Spotlight. ${applicationName} is replaced by the app's name; keep it in every translation.",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Check an archive with ${applicationName}"
+          }
+        }
+      }
+    },
+    "Compress files with ${applicationName}": {
+      "comment": "Spoken or typed phrase that runs the Create Archive App Shortcut from Siri or Spotlight. ${applicationName} is replaced by the app's name; keep it in every translation.",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Compress files with ${applicationName}"
+          }
+        }
+      }
+    },
+    "Create an archive with ${applicationName}": {
+      "comment": "Spoken or typed phrase that runs the Create Archive App Shortcut from Siri or Spotlight. ${applicationName} is replaced by the app's name; keep it in every translation.",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Create an archive with ${applicationName}"
+          }
+        }
+      }
+    },
+    "Extract an archive with ${applicationName}": {
+      "comment": "Spoken or typed phrase that runs the Extract Archive App Shortcut from Siri or Spotlight. ${applicationName} is replaced by the app's name; keep it in every translation.",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Extract an archive with ${applicationName}"
+          }
+        }
+      }
+    },
+    "List archive contents with ${applicationName}": {
+      "comment": "Spoken or typed phrase that runs the List Archive Contents App Shortcut from Siri or Spotlight. ${applicationName} is replaced by the app's name; keep it in every translation.",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "List archive contents with ${applicationName}"
+          }
+        }
+      }
+    },
+    "Make a ZIP with ${applicationName}": {
+      "comment": "Spoken or typed phrase that runs the Create Archive App Shortcut from Siri or Spotlight. ${applicationName} is replaced by the app's name; keep it in every translation.",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Make a ZIP with ${applicationName}"
+          }
+        }
+      }
+    },
+    "Show what is inside an archive with ${applicationName}": {
+      "comment": "Spoken or typed phrase that runs the List Archive Contents App Shortcut from Siri or Spotlight. ${applicationName} is replaced by the app's name; keep it in every translation.",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Show what is inside an archive with ${applicationName}"
+          }
+        }
+      }
+    },
+    "Test an archive with ${applicationName}": {
+      "comment": "Spoken or typed phrase that runs the Test Archive App Shortcut from Siri or Spotlight. ${applicationName} is replaced by the app's name; keep it in every translation.",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Test an archive with ${applicationName}"
+          }
+        }
+      }
+    },
+    "Unpack an archive with ${applicationName}": {
+      "comment": "Spoken or typed phrase that runs the Extract Archive App Shortcut from Siri or Spotlight. ${applicationName} is replaced by the app's name; keep it in every translation.",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Unpack an archive with ${applicationName}"
+          }
+        }
+      }
+    },
+    "Unzip files with ${applicationName}": {
+      "comment": "Spoken or typed phrase that runs the Extract Archive App Shortcut from Siri or Spotlight. ${applicationName} is replaced by the app's name; keep it in every translation.",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Unzip files with ${applicationName}"
+          }
+        }
+      }
+    }
+  },
+  "version": "1.0"
+}

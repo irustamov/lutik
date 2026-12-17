@@ -3,7 +3,7 @@ import XCTest
 
 /// Drives the demo video's Mac shots on the real app; LutikDemoRecorder films each one.
 /// Not a regular test: it skips unless KERNIR_DEMO_VIDEO=1 (TEST_RUNNER_KERNIR_DEMO_VIDEO=1), and
-/// only the demo video's Mac recording script (record-mac.sh, not in this repository) runs it, after it installed Lutik to /Applications (ql-test.sh),
+/// only the demo video's Mac recording script (record-mac.sh, not in the public repository) runs it, after it installed Lutik to /Applications (ql-test.sh),
 /// made Lutik the temporary default app for zip, and opened and placed one Finder window on a
 /// scratch folder holding project.zip.
 ///

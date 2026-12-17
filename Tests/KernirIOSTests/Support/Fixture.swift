@@ -9,6 +9,11 @@ enum Fixture {
         .deletingLastPathComponent()  // repository root
         .appendingPathComponent("Fixtures", isDirectory: true)
 
+    /// The fixtures can be read here (as in KernirMacTests' Fixture): shared tests skip when not.
+    static var isReadable: Bool {
+        FileManager.default.isReadableFile(atPath: root.appendingPathComponent("manifest.json").path)
+    }
+
     /// Copies `Fixtures/<relativePath>` into a fresh temporary folder and returns the copy.
     /// `name` renames the copy, for example to give it another file type.
     static func copy(_ relativePath: String, as name: String? = nil) throws -> URL {

@@ -1,7 +1,7 @@
 import XCTest
 
 /// Drives the demo video's iPhone shot (S4) on a simulator that the demo video's iOS recording script
-/// (record-ios.sh, not in this repository) records: Files opens `project.zip` in Lutik (Open With), Lutik lists it, `cover.png` previews, and the
+/// (record-ios.sh, not in the public repository) records: Files opens `project.zip` in Lutik (Open With), Lutik lists it, `cover.png` previews, and the
 /// preview's share sheet saves it with Save to Files into On My iPhone.
 ///
 /// Skips unless `KERNIR_DEMO_VIDEO=1` (`xcodebuild` passes `TEST_RUNNER_KERNIR_DEMO_VIDEO`

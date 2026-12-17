@@ -655,6 +655,17 @@ targets:
       # A file under Tests/KernirMacTests: moving or renaming it breaks the iOS project generation.
       - Tests/KernirMacTests/ArchiveNameEncodingTitleTests.swift
       - Tests/KernirMacTests/NestedArchiveTests.swift
+      # Shortcuts / App Intents: the actions' cores and the four intents, on iOS's own
+      # Fixture and FakeReader (Tests/KernirIOSTests/Support). Not ProbeFolderIntentTests (DEBUG, Mac spike).
+      - Tests/KernirMacTests/AppShortcutsTests.swift
+      - Tests/KernirMacTests/CreateArchiveIntentTests.swift
+      - Tests/KernirMacTests/ExtractArchiveIntentTests.swift
+      - Tests/KernirMacTests/ListArchiveContentsIntentTests.swift
+      - Tests/KernirMacTests/TestArchiveIntentTests.swift
+      - Tests/KernirMacTests/ShortcutArchiveActionsTests.swift
+      - Tests/KernirMacTests/ShortcutCreateTests.swift
+      - Tests/KernirMacTests/ShortcutListTests.swift
+      - Tests/KernirMacTests/ShortcutTestTests.swift
       # Throwaway defaults suites whose plists stay in the temporary folder (Foundation only).
       - Tests/KernirMacTests/Support/TestDefaults.swift
     dependencies:

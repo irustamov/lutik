@@ -1,4 +1,4 @@
-Look inside a ZIP, 7z or RAR without unpacking it. Take out just the file you need, add or remove files, and save the archive back. Select an archive in Finder and press Space to see what's inside.
+Create ZIP, 7z and TAR archives, and edit them without unpacking: take out just the file you need, add or remove files, and save the archive back. RAR files open too, read-only. Select an archive in Finder and press Space to see what's inside.
 
 Lutik is named after our dog. In loving memory of Lutik, a loyal companion whose warmth, joy, and gentle presence brought light into every day. Though Lutik is no longer with us, the love we shared and the memories we made will stay in our hearts forever. Run free across the rainbow bridge, sweet Lutik.
 
@@ -22,6 +22,7 @@ What you can do
 - See the SHA-256 checksum of an archive in Get Info.
 - Open an archive inside an archive in Lutik, or with its default app.
 - Choose whether Lutik tests the original before a save replaces it.
+- Extract, create, list and test archives in the Shortcuts app, with the actions Extract Archive, Create Archive, List Archive Contents and Test Archive.
 
 In Finder
 - Select an archive and press Space to see what's inside with Quick Look. Double-click an archive inside it to look into that one too.

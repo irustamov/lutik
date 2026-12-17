@@ -4,7 +4,7 @@
 
 # Lutik
 
-**Zip, 7z & RAR viewer for Mac, iPhone and iPad.** Look inside an archive, take out one file, add or remove files and save it back. Free, open source, built with SwiftUI.
+**Zip, RAR & 7z archiver for Mac, iPhone and iPad.** Look inside an archive, take out one file, add or remove files and save it back, or create a new one. RAR is read-only. Free, open source, built with SwiftUI.
 
 **Lutik is named after our dog.**
 
@@ -12,7 +12,7 @@ In loving memory of Lutik, a loyal companion whose warmth, joy, and gentle prese
 
 Run free across the rainbow bridge, sweet Lutik.
 
-App Store name: *Lutik: Zip, 7z & RAR Viewer* · Website: [lutik.io](https://lutik.io)
+App Store: [Lutik](https://apps.apple.com/app/id6832736651) · Website: [lutik.io](https://lutik.io)
 
 Archive Utility unpacks everything at once. Lutik opens an archive like a folder instead: press Space in Finder to see what is inside, double-click to browse it, then take out just the file you need, or change the archive and save. It uses only stock Apple controls, so it looks and behaves like the rest of macOS and iOS. No account, no subscription, no "Pro" version, no ads, no tracking.
 
@@ -24,7 +24,7 @@ Archive Utility unpacks everything at once. Lutik opens an archive like a folder
 - **Open only:** RAR (v4, v5, multi-part), GZ, BZ2, XZ, ZST, TAR.ZST, ISO, CPIO, XAR, LHA, CAB.
 - **Passwords:** opens ZipCrypto and AES ZIPs and AES-256 7z archives (encrypted file names included). Saves ZIP with AES-256, AES-128 or ZipCrypto, and 7z with AES-256, which also hides the file names. Encrypted RAR and ZIPs with PKWARE Strong Encryption cannot be opened.
 - **Privacy:** no data collection, analytics or tracking. The App Store versions have no networking code, and the Mac App Store app runs in the App Sandbox without network access. The Mac version from GitHub checks lutik.io once a day for a new version and sends only the app version; updates download from GitHub. A password is kept only if you choose to remember it, in your Keychain.
-- **Download:** [Lutik.dmg](https://github.com/irustamov/lutik/releases/latest/download/Lutik.dmg) for Mac (signed and notarized), from [GitHub Releases](https://github.com/irustamov/lutik/releases). iPhone and iPad: [App Store](https://apps.apple.com/app/id6832736651). See [lutik.io](https://lutik.io).
+- **Download:** [Lutik.dmg](https://github.com/irustamov/lutik/releases/latest/download/Lutik.dmg) for Mac (signed and notarized), from [GitHub Releases](https://github.com/irustamov/lutik/releases), or the [Mac App Store](https://apps.apple.com/app/id6832736651). iPhone and iPad: [App Store](https://apps.apple.com/app/id6832736651). See [lutik.io](https://lutik.io).
 
 ## What it does
 
@@ -52,9 +52,9 @@ ZIP-based packages such as JAR, APK, AAB, XPI, WHL and NuGet open as ZIP. RAR is
 
 ## Get Lutik
 
-- **Mac, direct download:** Lutik 0.2.0 is out as a signed and notarized [`Lutik.dmg`](https://github.com/irustamov/lutik/releases/latest/download/Lutik.dmg) on [GitHub Releases](https://github.com/irustamov/lutik/releases).
-- **App Store for iPhone and iPad**, listed as *Lutik: Zip, 7z & RAR Viewer*: [available](https://apps.apple.com/app/id6832736651).
-- **Mac App Store:** submitted to Apple, awaiting release.
+- **Mac, direct download:** Lutik 0.3.0 is out as a signed and notarized [`Lutik.dmg`](https://github.com/irustamov/lutik/releases/latest/download/Lutik.dmg) on [GitHub Releases](https://github.com/irustamov/lutik/releases).
+- **App Store for iPhone and iPad**: [available](https://apps.apple.com/app/id6832736651).
+- **Mac App Store**: [available](https://apps.apple.com/app/id6832736651).
 
 Requires macOS 14 or later, or iOS / iPadOS 17 or later. Check [lutik.io](https://lutik.io) for availability.
 

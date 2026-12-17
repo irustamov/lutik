@@ -13,6 +13,10 @@ final class AppDelegate: UIResponder, UIApplicationDelegate {
         // nested archive opened meanwhile keeps its copy. Off main.
         let launch = Date()
         Task.detached(priority: .utility) { NestedArchiveCopy.sweep(createdBefore: launch) }
+        // Shortcuts actions' stale output in tmp/Intents, off the main thread.
+        // Deliberately not gated by `isHostedByTests`: tests sharing the default tmp/Intents root (the intents'
+        // `perform()`) only make fresh, locked runs, which the sweep never takes (unlocked and over 1 h only).
+        ShortcutArchiveActions.sweepAtLaunch()
         WelcomeSheet.applyDebugReset()
 
         // A new install's Documents is empty, and iOS hides an empty app folder from Files.

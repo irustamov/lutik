@@ -608,12 +608,12 @@ test_appstore_bundle_source_manifests_cover_required_apis() {
     [ "$(plutil -extract NSPrivacyTracking raw -o - "$manifest")" = false ] \
       || { echo "$path: NSPrivacyTracking is not false" >&2; return 1; }
     have=""
-    n="$(plutil -extract NSPrivacyAccessedAPITypes raw -o - "$manifest" 2>/dev/null)"; n="${n:-0}"
+    n="$(plutil -extract NSPrivacyAccessedAPITypes raw -o - "$manifest" 2>/dev/null || true)"; n="${n:-0}"
     for ((i = 0; i < n; i++)); do
       t="$(plutil -extract "NSPrivacyAccessedAPITypes.$i.NSPrivacyAccessedAPIType" raw -o - "$manifest" 2>/dev/null)"
       allowed="$(ab_allowed_reasons "$t")"
       [ -n "$allowed" ] || { echo "$path: unknown category '$t'" >&2; return 1; }
-      r="$(plutil -extract "NSPrivacyAccessedAPITypes.$i.NSPrivacyAccessedAPITypeReasons" raw -o - "$manifest" 2>/dev/null)"
+      r="$(plutil -extract "NSPrivacyAccessedAPITypes.$i.NSPrivacyAccessedAPITypeReasons" raw -o - "$manifest" 2>/dev/null || true)"
       [ "${r:-0}" -gt 0 ] || { echo "$path: $t has no reason" >&2; return 1; }
       for ((j = 0; j < r; j++)); do
         reason="$(plutil -extract "NSPrivacyAccessedAPITypes.$i.NSPrivacyAccessedAPITypeReasons.$j" raw -o - "$manifest")"

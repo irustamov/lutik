@@ -1,1 +1,1 @@
-Lutik: Zip, 7z & RAR Viewer
+Lutik: Zip, RAR & 7z Archiver

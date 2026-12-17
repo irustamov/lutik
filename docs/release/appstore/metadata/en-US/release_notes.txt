@@ -1,1 +1,5 @@
-First release. Look inside ZIP, 7z, RAR and other archives, preview files, add, remove and rename them, extract what you need, and save the archive back. Free and open source.
+- Lutik now works with Shortcuts. New actions: Extract Archive, Create Archive, List Archive Contents and Test Archive, plus a ready-made shortcut for each in the Shortcuts app.
+- Extract Archive returns the extracted files. To keep them, add Save File after it.
+- Create Archive makes a ZIP, 7z, TAR, TAR.GZ, TAR.BZ2 or TAR.XZ archive. Give it a password to encrypt a ZIP or 7z with AES-256.
+- List Archive Contents returns each item's path, size and date. Test Archive reports any damaged items.
+- Password-protected archives work too. Type the password in the action, or leave it empty and Shortcuts asks for it when needed.

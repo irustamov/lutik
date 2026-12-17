@@ -38,6 +38,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         ArchiveActions.sweepClipboardExports()
         // Drag-out folders (`ArchiveDragOutFiles`) a crashed run left, once old; none while tests host the app.
         ArchiveDragOutFolders.removeLeftovers()
+        // Shortcuts actions' stale output in tmp/Intents, off the main thread.
+        // Deliberately not gated by `isHostedByTests`: tests sharing the default tmp/Intents root (the intents'
+        // `perform()`) only make fresh, locked runs, which the sweep never takes (unlocked and over 1 h only).
+        ShortcutArchiveActions.sweepAtLaunch()
         // Open With copies (`OpenedFiles`) a crashed run left, once a day old: in their folder of the per-user cache
         // folder only (the container's temporary folder is the OS's to purge, and holds other features' folders);
         // none while tests host the app.

@@ -20,7 +20,7 @@
 				<string>C617.1</string>
 			</array>
 		</dict>
-		<!-- fstatfs is linked through libarchive; the extension never writes, the reason matches the apps' manifests. -->
+		<!-- statfs and volumeAvailableCapacityForImportantUsage in KernirCore's PreviewExtraction (and fstatfs through libarchive): the free space is checked before a nested preview writes an entry to a temporary file; the reason matches the apps' manifests. -->
 		<dict>
 			<key>NSPrivacyAccessedAPIType</key>
 			<string>NSPrivacyAccessedAPICategoryDiskSpace</string>

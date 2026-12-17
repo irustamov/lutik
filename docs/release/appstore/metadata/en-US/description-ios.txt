@@ -1,4 +1,4 @@
-Open a ZIP, 7z, TAR or RAR file from Files or the Share sheet. Preview any file in it, take out just the file you need, add or remove files, and save the archive back in place.
+Create and edit ZIP, 7z and TAR archives on iPhone and iPad. Open one from Files or the Share sheet, preview any file in it, take out just the file you need, add or remove files, and save the archive back in place. RAR files open too, read-only.
 
 Why I made Lutik
 I kept running into the same problem with archives: the built-in tools weren't enough for what I needed. I wanted to look inside an archive, take out one file, drop in another and save it back, without unpacking everything first. So I built Lutik for myself, and now I'm sharing it with everyone, for free.
@@ -20,6 +20,7 @@ What you can do
 - Save changes back in place, and undo what you changed.
 - Check an archive for damage with Test Archive, and get the good files out of a damaged one with Extract Undamaged Items.
 - See the SHA-256 checksum of an archive in Info.
+- Extract, create, list and test archives in the Shortcuts app, with the actions Extract Archive, Create Archive, List Archive Contents and Test Archive.
 
 Formats
 - Read: ZIP, 7z, TAR, GZ, BZ2, XZ, ISO and RAR, including multi-part RAR and split ZIP sets.

@@ -1,0 +1,574 @@
+{
+  "sourceLanguage": "en",
+  "strings": {
+    "%@": {
+      "comment": "The text form of a Shortcuts value, shown as is: an Archive Item's path inside the archive, or an Archive Test Result's headline (already localized).",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%@"
+          }
+        }
+      },
+      "shouldTranslate": false
+    },
+    "%lld items": {
+      "comment": "Spoken or shown by Siri and Spotlight after List Archive Contents runs: how many items the archive holds. %lld = the number of items.",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%#@n@"
+          },
+          "substitutions": {
+            "n": {
+              "argNum": 1,
+              "formatSpecifier": "lld",
+              "variations": {
+                "plural": {
+                  "one": {
+                    "stringUnit": {
+                      "state": "translated",
+                      "value": "%arg item"
+                    }
+                  },
+                  "other": {
+                    "stringUnit": {
+                      "state": "translated",
+                      "value": "%arg items"
+                    }
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "7z": {
+      "comment": "An archive format's name in Create Archive's Format choices in Shortcuts. A format name: not translated.",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "7z"
+          }
+        }
+      },
+      "shouldTranslate": false
+    },
+    "A password typed here is saved in plain text in the shortcut. Leave it empty and Shortcuts asks for it when the archive needs one.": {
+      "comment": "Help text of the Password parameter of a Shortcuts action: warns that a typed password is stored unencrypted in the shortcut.",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "A password typed here is saved in plain text in the shortcut. Leave it empty and Shortcuts asks for it when the archive needs one."
+          }
+        }
+      }
+    },
+    "Archive": {
+      "comment": "Shortcuts action parameter: the archive file the action works on.",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Archive"
+          }
+        }
+      }
+    },
+    "Archive Format": {
+      "comment": "Name of the value type of Create Archive's Format parameter in Shortcuts: an archive format such as ZIP or 7z.",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Archive Format"
+          }
+        }
+      }
+    },
+    "Archive Item": {
+      "comment": "Name of the value type List Archive Contents returns in Shortcuts: one file or folder inside an archive.",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Archive Item"
+          }
+        }
+      }
+    },
+    "Archive Name": {
+      "comment": "Shortcuts action parameter: the file name of the archive Create Archive makes.",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Archive Name"
+          }
+        }
+      }
+    },
+    "Archive Test Result": {
+      "comment": "Name of the value type Test Archive returns in Shortcuts: whether an archive is intact, with a report.",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Archive Test Result"
+          }
+        }
+      }
+    },
+    "Checks that every item in an archive can be read without errors, and reports the damaged ones.": {
+      "comment": "Description of the Test Archive action in Shortcuts.",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Checks that every item in an archive can be read without errors, and reports the damaged ones."
+          }
+        }
+      }
+    },
+    "Compresses files and folders into a new archive.": {
+      "comment": "Description of the Create Archive action in Shortcuts.",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Compresses files and folders into a new archive."
+          }
+        }
+      }
+    },
+    "Create ${format} archive from ${files}": {
+      "comment": "Summary of the Create Archive action in Shortcuts. ${format} is the archive format (ZIP, 7z…), ${files} the input files; keep both tokens.",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Create ${format} archive from ${files}"
+          }
+        }
+      }
+    },
+    "Create Archive": {
+      "comment": "Title of the Create Archive action in Shortcuts.",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Create Archive"
+          }
+        }
+      }
+    },
+    "Created %@.": {
+      "comment": "Spoken or shown by Siri and Spotlight after Create Archive runs. %@ = the new archive's file name.",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Created %@."
+          }
+        }
+      }
+    },
+    "Date Modified": {
+      "comment": "Property of an Archive Item value in Shortcuts: when the file or folder inside the archive was last modified.",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Date Modified"
+          }
+        }
+      }
+    },
+    "Encrypted": {
+      "comment": "Property of an Archive Item value in Shortcuts: whether the item is encrypted with a password.",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Encrypted"
+          }
+        }
+      }
+    },
+    "Encrypts the archive (AES-256; ZIP and 7z only). A password typed here is saved in plain text in the shortcut. Leave it empty for no encryption.": {
+      "comment": "Help text of Create Archive's Password parameter in Shortcuts: what it does, and a warning that a typed password is stored unencrypted in the shortcut.",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Encrypts the archive (AES-256; ZIP and 7z only). A password typed here is saved in plain text in the shortcut. Leave it empty for no encryption."
+          }
+        }
+      }
+    },
+    "Extract ${archive}": {
+      "comment": "Summary of the Extract Archive action in a shortcut; ${archive} is the archive parameter, shown as a tappable field.",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Extract ${archive}"
+          }
+        }
+      }
+    },
+    "Extract Archive": {
+      "comment": "Title of the Shortcuts action that extracts an archive.",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Extract Archive"
+          }
+        }
+      }
+    },
+    "Extracted %lld items.": {
+      "comment": "Spoken or shown by Siri and Spotlight after Extract Archive runs: how many items it extracted. %lld = the number of top-level items returned (one folder counts as 1).",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%#@n@"
+          },
+          "substitutions": {
+            "n": {
+              "argNum": 1,
+              "formatSpecifier": "lld",
+              "variations": {
+                "plural": {
+                  "one": {
+                    "stringUnit": {
+                      "state": "translated",
+                      "value": "Extracted %arg item."
+                    }
+                  },
+                  "other": {
+                    "stringUnit": {
+                      "state": "translated",
+                      "value": "Extracted %arg items."
+                    }
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "Extracts the files and folders in an archive.": {
+      "comment": "Description of the Extract Archive action in the Shortcuts app.",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Extracts the files and folders in an archive."
+          }
+        }
+      }
+    },
+    "Files": {
+      "comment": "Shortcuts action parameter: the files and folders Create Archive puts into the new archive.",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Files"
+          }
+        }
+      }
+    },
+    "Format": {
+      "comment": "Shortcuts action parameter: the format of the archive Create Archive makes (ZIP, 7z, TAR…).",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Format"
+          }
+        }
+      }
+    },
+    "Is Folder": {
+      "comment": "Property of an Archive Item value in Shortcuts: whether the item is a folder.",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Is Folder"
+          }
+        }
+      }
+    },
+    "Is Intact": {
+      "comment": "Property of an Archive Test Result value in Shortcuts: true when every item in the archive read without errors.",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Is Intact"
+          }
+        }
+      }
+    },
+    "List Archive Contents": {
+      "comment": "Title of the Shortcuts action that lists the files and folders in an archive.",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "List Archive Contents"
+          }
+        }
+      }
+    },
+    "List the contents of ${archive}": {
+      "comment": "Summary of the List Archive Contents action in a shortcut; ${archive} is the archive parameter, shown as a tappable field.",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "List the contents of ${archive}"
+          }
+        }
+      }
+    },
+    "Lists the files and folders in an archive, with their path, size and date.": {
+      "comment": "Description of the List Archive Contents action in the Shortcuts app.",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Lists the files and folders in an archive, with their path, size and date."
+          }
+        }
+      }
+    },
+    "Name": {
+      "comment": "Property of an Archive Item value in Shortcuts: the item's file or folder name (the last part of its path).",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Name"
+          }
+        }
+      }
+    },
+    "No files to return. The archive may be empty or hold only links, which are left out.": {
+      "comment": "Spoken or shown by Siri and Spotlight after Extract Archive runs and has no file to return: the archive is empty or holds only Finder metadata (__MACOSX, ._ files), or every named item is a link (links are never returned) or lies under one. Named items that match nothing are an error instead.",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "No files to return. The archive may be empty or hold only links, which are left out."
+          }
+        }
+      }
+    },
+    "Only These Items": {
+      "comment": "Shortcuts action parameter: a list of paths inside the archive to extract instead of everything.",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Only These Items"
+          }
+        }
+      }
+    },
+    "Password": {
+      "comment": "Shortcuts action parameter: the archive's password (optional).",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Password"
+          }
+        }
+      }
+    },
+    "Path": {
+      "comment": "Property of an Archive Item value in Shortcuts: the item's path inside the archive, such as “docs/readme.md”.",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Path"
+          }
+        }
+      }
+    },
+    "Paths inside the archive to extract, such as “docs/readme.md”. Leave it empty to extract everything.": {
+      "comment": "Help text of the Only These Items parameter of the Extract Archive Shortcuts action.",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Paths inside the archive to extract, such as “docs/readme.md”. Leave it empty to extract everything."
+          }
+        }
+      }
+    },
+    "Report": {
+      "comment": "Property of an Archive Test Result value in Shortcuts: the test's text report, naming each damaged item and why.",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Report"
+          }
+        }
+      }
+    },
+    "Shortcuts passed “%@” without its contents.": {
+      "comment": "Detail of a Shortcuts action's error: the archive file it was given can't be read and came with no data. The placeholder is the file name.",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Shortcuts passed “%@” without its contents."
+          }
+        }
+      }
+    },
+    "Size": {
+      "comment": "Property of an Archive Item value in Shortcuts: the item's uncompressed size in bytes.",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Size"
+          }
+        }
+      }
+    },
+    "TAR": {
+      "comment": "An archive format's name in Create Archive's Format choices in Shortcuts. A format name: not translated.",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "TAR"
+          }
+        }
+      },
+      "shouldTranslate": false
+    },
+    "TAR.BZ2": {
+      "comment": "An archive format's name in Create Archive's Format choices in Shortcuts. A format name: not translated.",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "TAR.BZ2"
+          }
+        }
+      },
+      "shouldTranslate": false
+    },
+    "TAR.GZ": {
+      "comment": "An archive format's name in Create Archive's Format choices in Shortcuts. A format name: not translated.",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "TAR.GZ"
+          }
+        }
+      },
+      "shouldTranslate": false
+    },
+    "TAR.XZ": {
+      "comment": "An archive format's name in Create Archive's Format choices in Shortcuts. A format name: not translated.",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "TAR.XZ"
+          }
+        }
+      },
+      "shouldTranslate": false
+    },
+    "Test ${archive}": {
+      "comment": "Summary of the Test Archive action in a shortcut; ${archive} is the archive parameter, shown as a tappable field.",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Test ${archive}"
+          }
+        }
+      }
+    },
+    "Test Archive": {
+      "comment": "Shortcuts action title: checks that every item in an archive can be read.",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Test Archive"
+          }
+        }
+      }
+    },
+    "The new archive's name. Leave it empty to name it after the file or folder, or “Archive” for several.": {
+      "comment": "Help text of Create Archive's Archive Name parameter in Shortcuts. “Archive” is the default name for several items; keep it the same as that file name's translation.",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "The new archive's name. Leave it empty to name it after the file or folder, or “Archive” for several."
+          }
+        }
+      }
+    },
+    "There are no files or folders to archive.": {
+      "comment": "Error of the Create Archive action in Shortcuts: it was given no files or folders.",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "There are no files or folders to archive."
+          }
+        }
+      }
+    },
+    "This archive is password protected. Enter its password.": {
+      "comment": "Shortcuts asks for the password with this text when the archive needs one and none was given.",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "This archive is password protected. Enter its password."
+          }
+        }
+      }
+    },
+    "ZIP": {
+      "comment": "An archive format's name in Create Archive's Format choices in Shortcuts. A format name: not translated.",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "ZIP"
+          }
+        }
+      },
+      "shouldTranslate": false
+    }
+  },
+  "version": "1.0"
+}

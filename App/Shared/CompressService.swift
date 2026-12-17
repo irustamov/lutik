@@ -25,8 +25,11 @@ struct CompressService: Sendable {
     /// one is given, and returns its URL.
     /// Throws `ArchiveError.cancelled` when the task is cancelled before the archive is in place.
     /// `.DS_Store` files are left out by the engine.
+    /// `archiveNames`, when given, are the names the items take inside the archive, one per item in
+    /// order (nil, or a missing entry, keeps the item's own name): two items with one name would
+    /// otherwise make one entry (the later wins). The archive's own name still follows `items`.
     func compress(_ items: [URL], format: ArchiveFormat, in folder: URL? = nil, options: ArchiveWriteOptions? = nil,
-                  progress: ArchiveProgressHandler? = nil) async throws -> URL {
+                  progress: ArchiveProgressHandler? = nil, archiveNames: [String?]? = nil) async throws -> URL {
         // Checked first: with `folder` given, the guard below doesn't look at `items`.
         guard !items.isEmpty else { throw NothingToCompress() }
         // Plan with each item's folder spelled without symlinks, so a file reached through a link
@@ -52,8 +55,10 @@ struct CompressService: Sendable {
         }
 
         let staged = staging.appendingPathComponent("Archive." + format.fileExtension)
-        let changes = ArchiveChangeSet(additions: items.map {
-            ArchiveChangeSet.Addition(sourceURL: $0, destinationDirectory: "")
+        assert(archiveNames.map { $0.count == items.count } ?? true, "archiveNames needs one entry per item")
+        let changes = ArchiveChangeSet(additions: items.enumerated().map { index, item in
+            let given = archiveNames.flatMap { $0.indices.contains(index) ? $0[index] : nil }
+            return ArchiveChangeSet.Addition(sourceURL: item, destinationDirectory: "", archiveName: given)
         })
         try await ArchiveWriter.write(source: nil, changes: changes, format: format, to: staged,
                                       options: options, progress: progress)
